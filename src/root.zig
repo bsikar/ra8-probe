@@ -14,6 +14,7 @@ pub const loaders = @import("loaders/root.zig");
 pub const proto = @import("proto/root.zig");
 pub const discovery = @import("discovery.zig");
 pub const gdb = @import("gdb/root.zig");
+pub const boot = @import("boot/root.zig");
 
 pub const version = "0.1.0";
 
