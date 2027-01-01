@@ -5,6 +5,12 @@
     "src/main.zig"
   ],
   "covered_sources": [
+    "src/boot/commands.zig",
+    "src/boot/dlm.zig",
+    "src/boot/framing.zig",
+    "src/boot/mock_rom.zig",
+    "src/boot/root.zig",
+    "src/boot/session.zig",
     "src/discovery.zig",
     "src/gdb/dispatch.zig",
     "src/gdb/memory_map.zig",
@@ -52,5 +58,5 @@
     "src/target.zig",
     "src/transport.zig"
   ],
-  "minimum_tests": 70
+  "minimum_tests": 86
 }
