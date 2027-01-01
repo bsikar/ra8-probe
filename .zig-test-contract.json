@@ -54,9 +54,18 @@
     "src/proto/wire.zig",
     "src/root.zig",
     "src/safety.zig",
+    "src/swd/cortex_m.zig",
+    "src/swd/dp.zig",
+    "src/swd/dual_core.zig",
+    "src/swd/health.zig",
+    "src/swd/mem_ap.zig",
+    "src/swd/mock_bus.zig",
+    "src/swd/rom_table.zig",
+    "src/swd/root.zig",
     "src/swd/types.zig",
+    "src/swd/wake.zig",
     "src/target.zig",
     "src/transport.zig"
   ],
-  "minimum_tests": 86
+  "minimum_tests": 100
 }
