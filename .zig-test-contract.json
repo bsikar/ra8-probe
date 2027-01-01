@@ -5,7 +5,16 @@
     "src/main.zig"
   ],
   "covered_sources": [
+    "src/discovery.zig",
     "src/host/root.zig",
+    "src/host/serial/linux.zig",
+    "src/host/serial/macos.zig",
+    "src/host/serial/root.zig",
+    "src/host/serial/windows.zig",
+    "src/host/usb/linux.zig",
+    "src/host/usb/macos.zig",
+    "src/host/usb/root.zig",
+    "src/host/usb/windows.zig",
     "src/image/bin.zig",
     "src/image/elf.zig",
     "src/image/ihex.zig",
@@ -20,11 +29,16 @@
     "src/loaders/root.zig",
     "src/loaders/runner.zig",
     "src/main.zig",
+    "src/proto/cmsis_dap.zig",
+    "src/proto/jlink_swd.zig",
+    "src/proto/jlink_usb.zig",
+    "src/proto/root.zig",
+    "src/proto/wire.zig",
     "src/root.zig",
     "src/safety.zig",
     "src/swd/types.zig",
     "src/target.zig",
     "src/transport.zig"
   ],
-  "minimum_tests": 36
+  "minimum_tests": 55
 }
