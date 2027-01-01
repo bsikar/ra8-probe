@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const args = @import("args.zig");
+const gdb_cmd = @import("gdb_cmd.zig");
 const image = @import("../image/root.zig");
 const json = @import("json.zig");
 const memprobe_cmd = @import("memprobe.zig");
@@ -61,6 +62,7 @@ pub fn run(
         .wake => |o| cmdWake(alloc, o, sess, out, err_out),
         .rtt => |o| rtt_cmd.run(alloc, o, sess, out, err_out),
         .boot => |o| nv_cmd.cmdBoot(alloc, o, sess, out, err_out),
+        .gdb => |o| gdb_cmd.run(alloc, o, sess, out, err_out),
     };
 }
 

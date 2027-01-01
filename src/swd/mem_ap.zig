@@ -190,7 +190,7 @@ pub const MemAp = struct {
         }
         var word_buf: [64]u32 = undefined;
         while (out.len - pos >= 4) {
-            const count = @min(word_buf.len, (out.len - pos) / 4);
+            const count: usize = @min(word_buf.len, (out.len - pos) / 4);
             try self.readWords(addr, word_buf[0..count]);
             for (word_buf[0..count]) |w| {
                 std.mem.writeInt(u32, out[pos..][0..4], w, .little);
@@ -218,7 +218,7 @@ pub const MemAp = struct {
         }
         var word_buf: [64]u32 = undefined;
         while (data.len - pos >= 4) {
-            const count = @min(word_buf.len, (data.len - pos) / 4);
+            const count: usize = @min(word_buf.len, (data.len - pos) / 4);
             for (0..count) |i| {
                 word_buf[i] = std.mem.readInt(u32, data[pos + i * 4 ..][0..4], .little);
             }

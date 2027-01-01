@@ -1,0 +1,312 @@
+//! SPDX-License-Identifier: MIT
+//! Copyright (c) 2026 Brighton Sikarskie
+//!
+//! Transport-agnostic live probe engine (`LiveSwdEngine`) and ROM bootloader
+//! helpers (`runBootInfo`, `runBootDlm`, `runBootFlash`, `runBootErase`)
+//! bridging `transport.SwdWire` / `transport.SerialPort` to M2 SWD, M3 SRAM
+//! loaders, M4 ROM boot, M5 CLI `ProbeSession`, and M6 `LiveDebugTarget`.
+
+const std = @import("std");
+const boot = @import("../boot/root.zig");
+const cli_session = @import("../cli/session.zig");
+const gdb_target = @import("gdb_target.zig");
+const loader_bridge = @import("loader_bridge.zig");
+const safety = @import("../safety.zig");
+const swd = @import("../swd/root.zig");
+const target = @import("../target.zig");
+const transport = @import("../transport.zig");
+
+const SessionError = cli_session.SessionError;
+
+/// Active SWD connection state over an injected `transport.SwdWire`.
+pub const LiveSwdEngine = struct {
+    dp: swd.DebugPort,
+    dual: swd.DualCoreSession,
+    active_ap: swd.types.ApAddress = .{ .v1 = 0 },
+    connected: bool = false,
+    policy: safety.Policy = .{},
+
+    /// Connect to an SWD target via `wire`, scan APs/ROM tables, and construct
+    /// a single- or dual-core `DualCoreSession`. Supports connect-under-reset.
+    pub fn attach(wire: transport.SwdWire, opts: cli_session.ConnectOpts) SessionError!LiveSwdEngine {
+        var dp = swd.DebugPort.init(wire);
+        const hz = @max(@as(u32, 100_000), opts.speed_khz * 1000);
+
+        if (opts.under_reset) {
+            wire.setReset(true) catch |e| return mapSwdError(e);
+        }
+        errdefer if (opts.under_reset) wire.setReset(false) catch {};
+
+        _ = dp.connect(hz, false) catch |e| {
+            // Fall back once to ADIv5.2/ADIv6 dormant-to-SWD wake sequence.
+            _ = dp.connect(hz, true) catch return mapSwdError(e);
+        };
+        errdefer dp.disconnect();
+
+        var eng = LiveSwdEngine{
+            .dp = dp,
+            .dual = swd.DualCoreSession.initSingle(swd.Core.init(swd.MemAp.init(&dp, .{ .v1 = 0 }))),
+            .connected = true,
+        };
+        eng.rebindPointers();
+
+        if (opts.under_reset) {
+            eng.dual.cpu0.mem.write32(
+                swd.cortex_m.reg_dhcsr,
+                swd.cortex_m.dhcsr_dbgkey | swd.cortex_m.dhcsr_c_debugen | swd.cortex_m.dhcsr_c_halt,
+            ) catch |e| return mapSwdError(e);
+            eng.dual.cpu0.mem.write32(swd.cortex_m.reg_demcr, swd.cortex_m.demcr_vc_corereset) catch |e| return mapSwdError(e);
+            wire.setReset(false) catch |e| return mapSwdError(e);
+            eng.dual.cpu0.halt() catch |e| return mapSwdError(e);
+            eng.dual.cpu0.mem.write32(swd.cortex_m.reg_demcr, 0) catch {};
+        }
+
+        const scan = swd.rom_table.scanAps(&eng.dp, 8) catch swd.rom_table.ScanResult{};
+        if (scan.core_count > 0) {
+            if (swd.DualCoreSession.fromScanResult(&eng.dp, scan)) |dual| {
+                eng.dual = dual;
+                eng.active_ap = dual.cpu0.mem.ap;
+            } else |_| {}
+        }
+        return eng;
+    }
+
+    /// Re-seat internal `MemAp.dp` pointers after moving `LiveSwdEngine` by value.
+    pub fn rebindPointers(self: *LiveSwdEngine) void {
+        self.dual.cpu0.mem.dp = &self.dp;
+        if (self.dual.cpu1) |*c1| c1.mem.dp = &self.dp;
+    }
+
+    pub fn detach(self: *LiveSwdEngine) void {
+        if (!self.connected) return;
+        self.dp.disconnect();
+        self.connected = false;
+    }
+
+    /// Strictly read-only, non-halting health and chip-identity probe.
+    pub fn readInfo(self: *LiveSwdEngine, hint: ?target.TargetInfo) SessionError!cli_session.TargetHealth {
+        if (!self.connected) return error.Disconnected;
+        self.rebindPointers();
+        const hint_id = if (hint) |h| h.id else null;
+        const rep = swd.health.probeReadOnly(&self.dp, self.active_ap, hint_id) catch |e| return mapSwdError(e);
+        var out = cli_session.TargetHealth{
+            .vtref_mv = rep.vtref_mv,
+            .dpidr = rep.dpidr,
+            .cpuid = rep.cpuid,
+            .dhcsr = rep.dhcsr,
+        };
+        const pnr = rep.pnrText();
+        if (pnr.len > 0) out.setPnr(pnr);
+        return out;
+    }
+
+    pub fn readMem(self: *LiveSwdEngine, addr: u32, buf: []u8) SessionError!void {
+        if (!self.connected) return error.Disconnected;
+        self.rebindPointers();
+        if (buf.len == 4 and (addr & 3) == 0) {
+            const w = self.dual.cpu0.mem.read32(addr) catch |e| return mapSwdError(e);
+            std.mem.writeInt(u32, buf[0..4], w, .little);
+            return;
+        }
+        self.dual.cpu0.mem.readBytes(addr, buf) catch |e| return mapSwdError(e);
+    }
+
+    /// Write target memory, preserving exact 8/16/32-bit bus width for aligned MMIO writes.
+    pub fn writeMem(self: *LiveSwdEngine, addr: u32, data: []const u8) SessionError!void {
+        if (!self.connected) return error.Disconnected;
+        self.rebindPointers();
+        if (data.len == 1) {
+            self.dual.cpu0.mem.write8(addr, data[0]) catch |e| return mapSwdError(e);
+            return;
+        }
+        if (data.len == 2 and (addr & 1) == 0) {
+            const v = std.mem.readInt(u16, data[0..2], .little);
+            self.dual.cpu0.mem.write16(addr, v) catch |e| return mapSwdError(e);
+            return;
+        }
+        if (data.len == 4 and (addr & 3) == 0) {
+            const v = std.mem.readInt(u32, data[0..4], .little);
+            self.dual.cpu0.mem.write32(addr, v) catch |e| return mapSwdError(e);
+            return;
+        }
+        self.dual.cpu0.mem.writeBytes(addr, data) catch |e| return mapSwdError(e);
+    }
+
+    pub fn programSegment(self: *LiveSwdEngine, dev: target.DeviceId, addr: u32, data: []const u8) SessionError!void {
+        if (!self.connected) return error.Disconnected;
+        self.rebindPointers();
+        loader_bridge.programSegment(&self.dual, dev, addr, data, self.policy) catch |e| return mapBridgeError(e);
+    }
+
+    pub fn eraseRegion(
+        self: *LiveSwdEngine,
+        dev: target.DeviceId,
+        kind: cli_session.EraseKind,
+        addr: ?u32,
+        len: ?u32,
+    ) SessionError!cli_session.EraseReport {
+        if (!self.connected) return error.Disconnected;
+        self.rebindPointers();
+        return loader_bridge.eraseRegion(&self.dual, dev, kind, addr, len, self.policy) catch |e| return mapBridgeError(e);
+    }
+
+    pub fn halt(self: *LiveSwdEngine) SessionError!void {
+        if (!self.connected) return error.Disconnected;
+        self.rebindPointers();
+        self.dual.cpu0.halt() catch |e| return mapSwdError(e);
+    }
+
+    pub fn resumeCore(self: *LiveSwdEngine) SessionError!void {
+        if (!self.connected) return error.Disconnected;
+        self.rebindPointers();
+        self.dual.cpu0.resumeCore() catch |e| return mapSwdError(e);
+    }
+
+    pub fn reset(self: *LiveSwdEngine, halt_after: bool) SessionError!void {
+        if (!self.connected) return error.Disconnected;
+        self.rebindPointers();
+        if (halt_after) {
+            self.dual.cpu0.resetHalt() catch |e| return mapSwdError(e);
+        } else {
+            self.dual.cpu0.resetRun() catch |e| return mapSwdError(e);
+        }
+    }
+
+    pub fn makeGdbTarget(self: *LiveSwdEngine, dev: target.DeviceId, policy: safety.Policy) gdb_target.LiveDebugTarget {
+        self.rebindPointers();
+        return gdb_target.LiveDebugTarget.init(dev, &self.dual, policy);
+    }
+};
+
+/// Execute `boot info` over a connected `transport.SerialPort` (MD=0 ROM boot).
+pub fn runBootInfo(serial_port: transport.SerialPort, mode: boot.LinkMode) SessionError!cli_session.BootInfo {
+    var adapter = boot.SerialPortAdapter{ .port = serial_port, .timeout_ms = 1000 };
+    var sess = boot.BootSession.init(adapter.stream(), mode, .default_safe);
+    sess.handshake() catch return error.BootError;
+    sess.inquiry() catch return error.BootError;
+    const rep = sess.inspectDlmAndIdau() catch return error.BootError;
+    return .{
+        .device = null,
+        .dlm_state = rep.dlm_state.label(),
+        .security_flags = rep.security_flags.raw,
+        .idau_boundary = rep.idau.code_secure_bytes,
+    };
+}
+
+/// Execute `boot dlm` (`--initialize` or `--transition`) over `transport.SerialPort`.
+pub fn runBootDlm(
+    serial_port: transport.SerialPort,
+    mode: boot.LinkMode,
+    req: cli_session.BootDlmRequest,
+    policy: boot.SafetyPolicy,
+) SessionError!cli_session.BootInfo {
+    var adapter = boot.SerialPortAdapter{ .port = serial_port, .timeout_ms = 1000 };
+    var sess = boot.BootSession.init(adapter.stream(), mode, policy);
+    sess.handshake() catch return error.BootError;
+    sess.inquiry() catch return error.BootError;
+    const before = sess.inspectDlmAndIdau() catch return error.BootError;
+
+    if (req.initialize) {
+        sess.initialize() catch return error.BootError;
+    }
+    if (req.transition) |name| {
+        const dst = parseDlmState(name) orelse return error.BootError;
+        sess.transitionDlm(before.dlm_state, dst, null) catch return error.BootError;
+    }
+    const after = sess.inspectDlmAndIdau() catch before;
+    return .{
+        .device = null,
+        .dlm_state = after.dlm_state.label(),
+        .security_flags = after.security_flags.raw,
+        .idau_boundary = after.idau.code_secure_bytes,
+    };
+}
+
+/// Execute `boot flash` over `transport.SerialPort`.
+pub fn runBootFlash(
+    serial_port: transport.SerialPort,
+    mode: boot.LinkMode,
+    addr: u32,
+    data: []const u8,
+    policy: boot.SafetyPolicy,
+) SessionError!void {
+    var adapter = boot.SerialPortAdapter{ .port = serial_port, .timeout_ms = 2000 };
+    var sess = boot.BootSession.init(adapter.stream(), mode, policy);
+    sess.handshake() catch return error.BootError;
+    sess.inquiry() catch return error.BootError;
+    sess.write(addr, data) catch return error.BootError;
+}
+
+/// Execute `boot erase` over `transport.SerialPort`.
+pub fn runBootErase(
+    serial_port: transport.SerialPort,
+    mode: boot.LinkMode,
+    dev: target.DeviceId,
+    addr_opt: ?u32,
+    len_opt: ?u32,
+    policy: boot.SafetyPolicy,
+) SessionError!u32 {
+    const info = target.forDevice(dev);
+    const start = addr_opt orelse info.code_nv.base;
+    const len = len_opt orelse info.code_nv.size;
+    if (len == 0) return error.OutOfBounds;
+    const end_addr = start + len - 1;
+
+    var adapter = boot.SerialPortAdapter{ .port = serial_port, .timeout_ms = 2000 };
+    var sess = boot.BootSession.init(adapter.stream(), mode, policy);
+    sess.handshake() catch return error.BootError;
+    sess.inquiry() catch return error.BootError;
+    sess.erase(start, end_addr) catch return error.BootError;
+    return len;
+}
+
+pub fn parseDlmState(name: []const u8) ?boot.DlmState {
+    const states = [_]boot.DlmState{
+        .cm,      .ssd,     .nsecsd,  .dpl,     .lck_dbg, .lck_boot,
+        .rma_req, .rma_ack, .oem_pl2, .oem_pl1, .oem_pl0,
+    };
+    for (states) |st| {
+        if (std.ascii.eqlIgnoreCase(name, st.label())) return st;
+    }
+    return null;
+}
+
+pub fn mapSwdError(err: swd.types.SwdError) SessionError {
+    return switch (err) {
+        error.Timeout => error.Timeout,
+        error.Disconnected => error.Disconnected,
+        error.Unsupported => error.Unsupported,
+        else => error.IoError,
+    };
+}
+
+pub fn mapBridgeError(err: loader_bridge.BridgeError) SessionError {
+    return switch (err) {
+        error.SafetyRefused => error.TargetLocked,
+        error.UnsupportedAddress => error.OutOfBounds,
+        error.Timeout => error.Timeout,
+        error.LoaderFailed, error.SwdError => error.IoError,
+    };
+}
+
+test "LiveSwdEngine attaches, scans dual cores, reads non-halting health, and preserves MMIO widths" {
+    var bus = swd.mock_bus.MockSwdBus{ .vtref_mv = 3305 };
+    bus.setAp(0, 0x8477_0001, 0);
+    bus.setAp(1, 0x8477_0001, 0);
+    bus.putApWord(0, swd.cortex_m.reg_cpuid, 0x411F_D231);
+    bus.putApWord(1, swd.cortex_m.reg_cpuid, 0x410F_D214);
+    bus.putBytes(target.ra8d2.pnr_addr, "R7KA8D2KFLCAC   ");
+
+    var eng = try LiveSwdEngine.attach(bus.wire(), .{ .speed_khz = 1000 });
+    defer eng.detach();
+    try std.testing.expectEqual(@as(u8, 2), eng.dual.coreCount());
+
+    const h = try eng.readInfo(target.ra8d2);
+    try std.testing.expectEqual(@as(?u16, 3305), h.vtref_mv);
+    try std.testing.expectEqual(target.DeviceId.ra8d2, h.identifyTarget().?.id);
+    try std.testing.expect(!bus.wroteAddr(swd.cortex_m.reg_dhcsr));
+
+    try eng.writeMem(0x4001_E3FA, &.{ 0x02, 0xA5 });
+    try std.testing.expectEqual(@as(u32, 0x4001_E3FA), bus.writes[0].addr);
+    try std.testing.expectEqual(@as(u32, 0xA502_0000), bus.writes[0].val);
+}

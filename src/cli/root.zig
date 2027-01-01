@@ -17,6 +17,7 @@ pub const commands = @import("commands.zig");
 pub const nv_cmd = @import("nv_cmd.zig");
 pub const memprobe = @import("memprobe.zig");
 pub const rtt_cmd = @import("rtt_cmd.zig");
+pub const gdb_cmd = @import("gdb_cmd.zig");
 
 pub const ExitCode = args.ExitCode;
 pub const Command = args.Command;

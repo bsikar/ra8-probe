@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const rtt = @import("../rtt/root.zig");
+const safety = @import("../safety.zig");
 const target = @import("../target.zig");
 const transport = @import("../transport.zig");
 
@@ -14,6 +15,7 @@ pub const SessionError = error{
     ProbeNotFound,
     AmbiguousProbe,
     DuplicateSerial,
+    PermissionDenied,
     Disconnected,
     Timeout,
     IoError,
@@ -94,6 +96,16 @@ pub const BootDlmRequest = struct {
 
 pub const LeaseAction = enum { acquire, release };
 
+pub const GdbServeRequest = struct {
+    host: []const u8 = "127.0.0.1",
+    port: u16 = 2331,
+    device: target.DeviceId,
+    policy: safety.Policy = .{},
+    once: bool = false,
+    json: bool = false,
+    serial: []const u8 = "",
+};
+
 /// High-level probe, target, ROM-boot, and host-file session interface.
 pub const ProbeSession = struct {
     ptr: *anyopaque,
@@ -120,6 +132,7 @@ pub const ProbeSession = struct {
         runLeaseHook: *const fn (*anyopaque, []const u8, LeaseAction, []const u8, []const u8, ?[]const u8) SessionError!void,
         sleepMs: *const fn (*anyopaque, u32) void,
         nowMs: *const fn (*anyopaque) u64,
+        serveGdb: ?*const fn (*anyopaque, std.mem.Allocator, GdbServeRequest, *std.Io.Writer, *std.Io.Writer) SessionError!void = null,
     };
 
     pub fn listProbes(self: ProbeSession, alloc: std.mem.Allocator) SessionError![]transport.ProbeInfo {
@@ -198,6 +211,16 @@ pub const ProbeSession = struct {
     }
     pub fn nowMs(self: ProbeSession) u64 {
         return self.vtable.nowMs(self.ptr);
+    }
+    pub fn serveGdb(
+        self: ProbeSession,
+        alloc: std.mem.Allocator,
+        req: GdbServeRequest,
+        out: *std.Io.Writer,
+        err_out: *std.Io.Writer,
+    ) SessionError!void {
+        const func = self.vtable.serveGdb orelse return error.Unsupported;
+        return func(self.ptr, alloc, req, out, err_out);
     }
 
     /// View this session as an `rtt.MemAccess` for non-halting RTT polling.
