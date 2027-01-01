@@ -57,8 +57,22 @@ pub fn build(b: *std.Build) void {
 
     const fmt_step = b.step("fmt-check", "Verify Zig source formatting");
     const fmt_cmd = b.addFmt(.{
-        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src") },
+        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src"), b.path("tools") },
         .check = true,
     });
     fmt_step.dependOn(&fmt_cmd.step);
+
+    const gate_mod = b.createModule(.{
+        .root_source_file = b.path("tools/gate.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const gate_exe = b.addExecutable(.{
+        .name = "ra8_probe_gate",
+        .root_module = gate_mod,
+    });
+    const gate_run = b.addRunArtifact(gate_exe);
+    const gate_step = b.step("gate", "Run formatting, size, terminology, and test-contract gates");
+    gate_step.dependOn(&fmt_cmd.step);
+    gate_step.dependOn(&gate_run.step);
 }

@@ -6,8 +6,17 @@
   ],
   "covered_sources": [
     "src/host/root.zig",
+    "src/image/bin.zig",
+    "src/image/elf.zig",
+    "src/image/ihex.zig",
+    "src/image/root.zig",
+    "src/image/segment.zig",
     "src/main.zig",
-    "src/root.zig"
+    "src/root.zig",
+    "src/safety.zig",
+    "src/swd/types.zig",
+    "src/target.zig",
+    "src/transport.zig"
   ],
-  "minimum_tests": 5
+  "minimum_tests": 24
 }

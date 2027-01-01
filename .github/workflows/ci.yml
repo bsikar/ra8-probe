@@ -39,43 +39,12 @@ jobs:
           tar -xf "/tmp/${tarball}" -C "/tmp/zig-${ZIG_VERSION}" --strip-components=1
           echo "/tmp/zig-${ZIG_VERSION}" >> "${GITHUB_PATH}"
 
-      - name: Verify formatting and file naming
+      - name: Run formatting, policy, and test-contract gate
         shell: bash
         run: |
           set -euo pipefail
           zig version
-          zig fmt --check build.zig build.zig.zon src
-          test "$(find src -name '*_test.zig' | wc -l)" -eq 0
-
-      - name: Enforce .zig-test-contract.json
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import json, pathlib, re, sys
-
-          contract = json.loads(pathlib.Path(".zig-test-contract.json").read_text())
-          roots = contract["test_roots"]
-          covered = set(contract["covered_sources"])
-          min_tests = int(contract["minimum_tests"])
-
-          actual_src = {str(p).replace("\\", "/") for p in pathlib.Path("src").rglob("*.zig")}
-          if covered != actual_src:
-              sys.exit(f"covered_sources mismatch: contract={sorted(covered)} actual={sorted(actual_src)}")
-
-          named_tests = 0
-          for root in roots:
-              p = pathlib.Path(root)
-              if not p.is_file():
-                  sys.exit(f"missing test root: {root}")
-              text = p.read_text()
-              if "refAllDeclsRecursive" not in text:
-                  sys.exit(f"{root} must invoke refAllDeclsRecursive")
-              named_tests += len(re.findall(r'^\s*test\s+"[^"]+"\s*\{', text, re.M))
-
-          if named_tests < min_tests:
-              sys.exit(f"named test count {named_tests} < minimum_tests {min_tests}")
-          print(f"Contract OK: {len(actual_src)} covered sources, {named_tests} named tests (>= {min_tests})")
-          PY
+          zig build gate
 
       - name: Run unit tests (Debug)
         run: zig build test --summary all

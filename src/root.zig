@@ -2,12 +2,14 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Core library root for `ra8_probe` (transport-agnostic; zero direct OS I/O).
-//! Implementation milestones (SWD/ADIv5.2-6, probe wire framing, Option-Setting
-//! safety fence, MRAM/FACI loaders, ROM bootloader, RTT, GDB RSP) land after
-//! scaffold and architecture review.
 
 const std = @import("std");
 pub const target_model = @import("ra8_target_model");
+pub const target = @import("target.zig");
+pub const safety = @import("safety.zig");
+pub const image = @import("image/root.zig");
+pub const transport = @import("transport.zig");
+pub const swd_types = @import("swd/types.zig");
 
 pub const version = "0.1.0";
 
@@ -36,6 +38,21 @@ test "ra8_target_model dual-core and single-core capabilities match blueprint" {
     try std.testing.expectEqual(@as(u8, 2), target_model.device.DeviceId.ra8p1.coreCount());
     try std.testing.expectEqual(@as(u8, 1), target_model.device.DeviceId.ra8e1.coreCount());
     try std.testing.expectEqual(@as(u8, 1), target_model.device.DeviceId.ra4t1.coreCount());
+}
+
+test "core root re-exports target, safety, image, transport, and swd_types" {
+    try std.testing.expectEqual(@as(u32, 0x6BA0_2477), swd_types.expected_swdp_dpidr);
+    try std.testing.expectEqual(@as(u32, 0x2206_0000), target.ra8e1.sram_work_area.base);
+    try std.testing.expectEqual(
+        safety.Decision.allow,
+        try safety.checkWrite(.ra4t1, 0x0000_0000, &.{ 0x00, 0x01 }, .{}),
+    );
+    var mock = transport.MockSwdWire{};
+    const w = mock.wire();
+    try w.connect(1_000_000);
+    try std.testing.expectEqual(swd_types.expected_swdp_dpidr, try w.transfer(swd_types.TransferRequest.dpRead(.reg0)));
+    w.disconnect();
+    try std.testing.expectEqual(image.Format.bin, image.detectFormat("raw"));
 }
 
 fn refAllDeclsRecursive(comptime T: type) void {
