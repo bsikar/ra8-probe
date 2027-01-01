@@ -10,6 +10,7 @@ pub const safety = @import("safety.zig");
 pub const image = @import("image/root.zig");
 pub const transport = @import("transport.zig");
 pub const swd_types = @import("swd/types.zig");
+pub const loaders = @import("loaders/root.zig");
 
 pub const version = "0.1.0";
 
