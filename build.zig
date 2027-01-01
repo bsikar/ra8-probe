@@ -5,12 +5,14 @@
 //! GDB RSP server, and RTT tool for Renesas RA (RA8/RA4) MCUs.
 
 const std = @import("std");
+const build_loaders = @import("build_loaders.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
     const target_model_mod = b.dependency("ra8_target_model", .{}).module("ra8_target_model");
+    const loader_outputs = build_loaders.addLoaders(b);
 
     const core_mod = b.addModule("ra8_probe", .{
         .root_source_file = b.path("src/root.zig"),
@@ -18,6 +20,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "ra8_target_model", .module = target_model_mod },
+            .{ .name = "loader_blobs", .module = loader_outputs.blobs_mod },
         },
     });
     if (b.dep_prefix.len != 0) return;
@@ -57,7 +60,7 @@ pub fn build(b: *std.Build) void {
 
     const fmt_step = b.step("fmt-check", "Verify Zig source formatting");
     const fmt_cmd = b.addFmt(.{
-        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src"), b.path("tools") },
+        .paths = &.{ b.path("build.zig"), b.path("build_loaders.zig"), b.path("build.zig.zon"), b.path("src"), b.path("tools") },
         .check = true,
     });
     fmt_step.dependOn(&fmt_cmd.step);
