@@ -15,7 +15,7 @@ SWD debugger, MRAM/flash programmer, multi-core GDB RSP server, ROM bootloader c
 
 <img src="docs/diagrams/probe_architecture.svg" alt="ra8-probe architecture: CLI, GDB RSP, and RTT adapters over a transport-agnostic CoreSight SWD, Option-Setting safety fence, and SRAM loader core isolated from native OS USB/HID/serial I/O in src/host" width="100%">
 
-> **Status:** M0–M7 software stack complete and wired end-to-end (M0 target catalog + safety fence + ELF/IHEX/BIN, M1 native OS USB/HID/serial + CMSIS-DAP + J-Link OB, M2 CoreSight ADIv5.2/ADIv6 SWD + dual-core CM85/CM33, M3 compiled Thumb-2 PIC SRAM loaders for MRAM/FACI, M4 Standard Boot Firmware + DLM guards, M5 CLI + live RTT + `memprobe`, M6 multi-core GDB RSP server, M7 live integration + HIL parity harness). See [`docs/architecture.md`](docs/architecture.md) and [`docs/hil-parity.md`](docs/hil-parity.md) for physical `star-hil` silicon verification status.
+> **Status:** M0-M7 software stack complete and wired end-to-end (M0 target catalog + safety fence + ELF/IHEX/BIN, M1 native OS USB/HID/serial + CMSIS-DAP + J-Link OB, M2 CoreSight ADIv5.2/ADIv6 SWD + dual-core CM85/CM33, M3 compiled Thumb-2 PIC SRAM loaders for MRAM/FACI, M4 Standard Boot Firmware + DLM guards, M5 CLI + live RTT + `memprobe`, M6 multi-core GDB RSP server, M7 live integration + HIL parity harness). See [`docs/architecture.md`](docs/architecture.md) and [`docs/hil-parity.md`](docs/hil-parity.md) for physical `star-hil` silicon verification status.
 
 ## Install
 
@@ -68,12 +68,13 @@ ra8_probe gdb --target ra8d2 --port 2331 --host 127.0.0.1    # multi-core CM85 +
 - **Out of scope:** Renesas E2 Lite (`045b:82a0`) uses a proprietary, undocumented USB protocol and is not supported.
 - **Option-Setting & OTP safety fence:** Writes overlapping Secure or Non-Secure (`+0x1000_0000`) Option-Setting, Extra-MRAM, OTP, and ARC windows (`0x02C0_0000..0x02FF_FFFF`, `0x0300_A000..0x0300_B0FF`, `0x2703_0050..0x2703_0877`, `0x0100_A000..0x0100_B0FF`) are stripped or refused by default unless `--allow-option-memory` is passed; irreversible OTP/PBPS/POFSPS/ARC/DLM-lock operations additionally require `--confirm-permanent-otp`.
 
-## Build, Gate & Test
+## Build & Test
 
 ```sh
-zig build gate
+zig build fmt-check
 zig build test --summary all
 zig build test -Doptimize=ReleaseSafe --summary all
+zig build check-loaders
 zig build -Dtarget=x86_64-linux -Doptimize=ReleaseSafe
 zig build -Dtarget=aarch64-linux -Doptimize=ReleaseSafe
 zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSafe

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Brighton Sikarskie
 .{
     .name = .ra8_probe,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0x533596f82a90ccd5,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
@@ -13,6 +13,7 @@
     },
     .paths = .{
         "build.zig",
+        "build_loaders.zig",
         "build.zig.zon",
         "src",
         "docs",
