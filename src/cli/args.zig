@@ -1,0 +1,298 @@
+//! SPDX-License-Identifier: MIT
+//! Copyright (c) 2026 Brighton Sikarskie
+//!
+//! CLI subcommand option types, deterministic exit codes, usage text, and
+//! top-level command parser for `ra8_probe`.
+
+const std = @import("std");
+const image = @import("../image/root.zig");
+const parse_cmds = @import("parse_cmds.zig");
+const safety = @import("../safety.zig");
+
+/// Deterministic CLI process exit codes across all `ra8_probe` subcommands.
+pub const ExitCode = enum(u8) {
+    ok = 0,
+    err = 1,
+    usage = 2,
+    safety_refused = 3,
+    probe_not_found = 4,
+    verify_failed = 5,
+    timeout = 6,
+
+    pub fn code(self: ExitCode) u8 {
+        return @backingInt(self);
+    }
+};
+
+pub const ParseError = error{
+    UnknownCommand,
+    UnknownFlag,
+    MissingValue,
+    MissingRequired,
+    InvalidNumber,
+    InvalidFormat,
+    InvalidAction,
+};
+
+pub const ListOpts = struct { json: bool = false };
+pub const TargetsOpts = struct { json: bool = false };
+
+pub const InfoOpts = struct {
+    target: ?[]const u8 = null,
+    serial: ?[]const u8 = null,
+    speed_khz: u32 = 4000,
+    min_vtref_mv: u16 = 2500,
+    json: bool = false,
+};
+
+pub const FlashOpts = struct {
+    path: []const u8,
+    target: ?[]const u8 = null,
+    serial: ?[]const u8 = null,
+    speed_khz: u32 = 1000,
+    addr: ?u32 = null,
+    format: ?image.Format = null,
+    verify: bool = true,
+    reset: bool = false,
+    run: bool = false,
+    halt: bool = false,
+    policy: safety.Policy = .{},
+    json: bool = false,
+};
+
+pub const VerifyOpts = struct {
+    path: []const u8,
+    target: ?[]const u8 = null,
+    serial: ?[]const u8 = null,
+    speed_khz: u32 = 4000,
+    addr: ?u32 = null,
+    format: ?image.Format = null,
+    policy: safety.Policy = .{},
+    json: bool = false,
+};
+
+pub const EraseOpts = struct {
+    target: ?[]const u8 = null,
+    serial: ?[]const u8 = null,
+    speed_khz: u32 = 1000,
+    addr: ?u32 = null,
+    len: ?u32 = null,
+    chip: bool = true,
+    data_flash: bool = false,
+    policy: safety.Policy = .{},
+    json: bool = false,
+};
+
+pub const MemprobePoll = struct {
+    elf: []const u8,
+    symbol: []const u8,
+    min_advance: u32 = 5,
+    seconds: u32 = 3,
+    failure_symbol: ?[]const u8 = null,
+    max_failure_advance: u32 = 0,
+    no_flash: bool = false,
+    lease_hook: ?[]const u8 = null,
+    lease_token: ?[]const u8 = null,
+};
+
+pub const MemprobeMode = union(enum) {
+    read32: struct { addr: u32, words: u32 = 1 },
+    write32: struct { addr: u32, value: u32 },
+    poll: MemprobePoll,
+};
+
+pub const MemprobeOpts = struct {
+    target: ?[]const u8 = null,
+    serial: ?[]const u8 = null,
+    speed_khz: u32 = 1000,
+    policy: safety.Policy = .{},
+    json: bool = true,
+    mode: MemprobeMode,
+};
+
+pub const ResetOpts = struct {
+    target: ?[]const u8 = null,
+    serial: ?[]const u8 = null,
+    speed_khz: u32 = 4000,
+    halt: bool = false,
+    json: bool = false,
+};
+
+pub const WakeOpts = struct {
+    target: ?[]const u8 = null,
+    serial: ?[]const u8 = null,
+    speed_khz: u32 = 1000,
+    attempts: u32 = 30,
+    delay_ms: u32 = 200,
+    elf: ?[]const u8 = null,
+    power_cycle: bool = true,
+    policy: safety.Policy = .{},
+    json: bool = false,
+};
+
+pub const RttOpts = struct {
+    target: ?[]const u8 = null,
+    serial: ?[]const u8 = null,
+    speed_khz: u32 = 4000,
+    elf: ?[]const u8 = null,
+    channel: u32 = 0,
+    cb_addr: ?u32 = null,
+    buf_symbol: ?[]const u8 = null,
+    buf_bytes: u32 = 128,
+    until_pattern: ?[]const u8 = null,
+    negative_pattern: ?[]const u8 = null,
+    timeout_ms: u32 = 10_000,
+    poll_ms: u32 = 20,
+    flash_before: bool = false,
+    short_ok: bool = false,
+    json: bool = false,
+};
+
+pub const BootAction = enum { info, dlm, flash, erase };
+
+pub const BootOpts = struct {
+    action: BootAction,
+    target: ?[]const u8 = null,
+    port: ?[]const u8 = null,
+    serial: ?[]const u8 = null,
+    baud: u32 = 115_200,
+    path: ?[]const u8 = null,
+    addr: ?u32 = null,
+    len: ?u32 = null,
+    initialize: bool = false,
+    transition: ?[]const u8 = null,
+    policy: safety.Policy = .{},
+    json: bool = false,
+};
+
+pub const Command = union(enum) {
+    help,
+    version,
+    targets: TargetsOpts,
+    list: ListOpts,
+    info: InfoOpts,
+    flash: FlashOpts,
+    verify: VerifyOpts,
+    erase: EraseOpts,
+    memprobe: MemprobeOpts,
+    reset: ResetOpts,
+    wake: WakeOpts,
+    rtt: RttOpts,
+    boot: BootOpts,
+};
+
+pub const usage_text =
+    \\ra8_probe -- SWD debugger, MRAM/flash programmer, ROM boot, and RTT tool for Renesas RA MCUs
+    \\
+    \\Usage: ra8_probe <command> [options]
+    \\
+    \\Commands:
+    \\  list        Enumerate attached debug/boot probes (VID:PID, serial, transport, VCOM)
+    \\  info        Read-only non-halting health check (VTref, DPIDR, CPUID, lockup, PNR)
+    \\  flash       Program .elf/.hex/.bin image with Option-Setting/OTP safety fence
+    \\  verify      Byte-exact readback verification against target memory
+    \\  erase       Code MRAM 0xFF fill or Flash sector/chip erase with safety fence
+    \\  memprobe    read32/write32 or ELF symbol counter polling with JSON receipt
+    \\  reset       Reset target (--halt or --run)
+    \\  wake        Deep Software Standby POR recovery loop with LPSCR clear
+    \\  rtt         Live non-halting SEGGER RTT scrape or --buf-symbol dump
+    \\  boot        USB-CDC / SCI ROM bootloader (info, dlm, flash, erase)
+    \\  targets     List supported Renesas RA targets from ra8_target_model
+    \\  --version   Print version and host OS
+    \\  --help      Show this help text
+    \\
+;
+
+/// Parse CLI arguments (excluding argv[0]). Empty arguments return `.help`.
+pub fn parse(argv: []const []const u8) ParseError!Command {
+    if (argv.len == 0) return .help;
+    const cmd = argv[0];
+    const rest = argv[1..];
+    if (isHelpFlag(cmd) or std.mem.eql(u8, cmd, "help")) return .help;
+    if (std.mem.eql(u8, cmd, "-V") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "version")) {
+        return .version;
+    }
+    if (hasHelp(rest)) return .help;
+    if (std.mem.eql(u8, cmd, "targets")) return .{ .targets = try parseJsonOnly(TargetsOpts, rest) };
+    if (std.mem.eql(u8, cmd, "list")) return .{ .list = try parseJsonOnly(ListOpts, rest) };
+    if (std.mem.eql(u8, cmd, "info") or std.mem.eql(u8, cmd, "health")) return .{ .info = try parse_cmds.parseInfo(rest) };
+    if (std.mem.eql(u8, cmd, "flash")) return .{ .flash = try parse_cmds.parseFlash(rest) };
+    if (std.mem.eql(u8, cmd, "verify")) return .{ .verify = try parse_cmds.parseVerify(rest) };
+    if (std.mem.eql(u8, cmd, "erase")) return .{ .erase = try parse_cmds.parseErase(rest) };
+    if (std.mem.eql(u8, cmd, "memprobe")) return .{ .memprobe = try parse_cmds.parseMemprobe(rest) };
+    if (std.mem.eql(u8, cmd, "reset")) return .{ .reset = try parse_cmds.parseReset(rest) };
+    if (std.mem.eql(u8, cmd, "wake") or std.mem.eql(u8, cmd, "recover-por")) return .{ .wake = try parse_cmds.parseWake(rest) };
+    if (std.mem.eql(u8, cmd, "rtt")) return .{ .rtt = try parse_cmds.parseRtt(rest) };
+    if (std.mem.eql(u8, cmd, "boot")) return .{ .boot = try parse_cmds.parseBoot(rest) };
+    return error.UnknownCommand;
+}
+
+pub fn applyPolicyFlag(policy: *safety.Policy, flag: []const u8) bool {
+    if (std.mem.eql(u8, flag, "--strip-option-memory")) {
+        policy.strip_benign_option_memory = true;
+        return true;
+    }
+    if (std.mem.eql(u8, flag, "--no-strip-option-memory")) {
+        policy.strip_benign_option_memory = false;
+        return true;
+    }
+    if (std.mem.eql(u8, flag, "--allow-option-memory")) {
+        policy.allow_option_memory = true;
+        return true;
+    }
+    if (std.mem.eql(u8, flag, "--confirm-permanent-otp")) {
+        policy.confirm_permanent_otp = true;
+        return true;
+    }
+    return false;
+}
+
+pub fn parseFormat(raw: []const u8) ParseError!image.Format {
+    if (std.ascii.eqlIgnoreCase(raw, "elf")) return .elf;
+    if (std.ascii.eqlIgnoreCase(raw, "hex") or std.ascii.eqlIgnoreCase(raw, "ihex")) return .ihex;
+    if (std.ascii.eqlIgnoreCase(raw, "bin")) return .bin;
+    return error.InvalidFormat;
+}
+
+pub fn parseU32(raw: []const u8) ParseError!u32 {
+    if (raw.len == 0) return error.InvalidNumber;
+    if (std.mem.startsWith(u8, raw, "0x") or std.mem.startsWith(u8, raw, "0X")) {
+        return std.fmt.parseInt(u32, raw[2..], 16) catch return error.InvalidNumber;
+    }
+    return std.fmt.parseInt(u32, raw, 10) catch return error.InvalidNumber;
+}
+
+pub fn nextVal(args: []const []const u8, idx: *usize) ParseError![]const u8 {
+    if (idx.* + 1 >= args.len) return error.MissingValue;
+    idx.* += 1;
+    if (args[idx.*].len == 0) return error.MissingValue;
+    return args[idx.*];
+}
+
+fn parseJsonOnly(comptime T: type, argv: []const []const u8) ParseError!T {
+    var out = T{};
+    for (argv) |a| {
+        if (std.mem.eql(u8, a, "--json")) out.json = true else return error.UnknownFlag;
+    }
+    return out;
+}
+
+fn isHelpFlag(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "-h") or std.mem.eql(u8, tok, "--help");
+}
+
+fn hasHelp(args: []const []const u8) bool {
+    for (args) |a| {
+        if (isHelpFlag(a)) return true;
+    }
+    return false;
+}
+
+test "parse dispatches top-level commands, help, version, and rejects unknown" {
+    try std.testing.expectEqual(Command.help, try parse(&.{}));
+    try std.testing.expectEqual(Command.help, try parse(&.{ "flash", "--help" }));
+    try std.testing.expectEqual(Command.version, try parse(&.{"--version"}));
+    try std.testing.expectEqual(@as(u32, 0x0200_0000), try parseU32("0x02000000"));
+    try std.testing.expectEqual(@as(u32, 4000), try parseU32("4000"));
+    try std.testing.expectError(error.UnknownCommand, parse(&.{"bogus"}));
+}
