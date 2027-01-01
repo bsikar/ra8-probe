@@ -134,7 +134,8 @@ pub fn programSegment(
     policy: safety.Policy,
 ) BridgeError!void {
     if (data.len == 0) return;
-    _ = safety.checkWrite(device, addr, data, policy) catch return error.SafetyRefused;
+    const decision = safety.checkWrite(device, addr, data, policy) catch return error.SafetyRefused;
+    if (decision != .allow) return error.SafetyRefused;
 
     const info = target.forDevice(device);
     const phys_addr = info.canonicalSecureAddr(addr);
@@ -257,7 +258,8 @@ fn checkEraseSafety(device: target.DeviceId, addr: u32, len: u32, policy: safety
     const probe_byte = [_]u8{0x00};
     for (safety.windowsFor(device)) |win| {
         const ov = win.overlap(addr, len) orelse continue;
-        _ = safety.checkWrite(device, @intCast(ov.start), &probe_byte, policy) catch return error.SafetyRefused;
+        const decision = safety.checkWrite(device, @intCast(ov.start), &probe_byte, policy) catch return error.SafetyRefused;
+        if (decision != .allow) return error.SafetyRefused;
     }
 }
 
@@ -287,6 +289,10 @@ test "loader_bridge refuses protected option/OTP writes before SWD and validates
     try std.testing.expectError(
         error.SafetyRefused,
         programSegment(&dual, .ra8d2, 0x02E0_76A0, &.{ 0x00, 0x01, 0x02, 0x03 }, .{}),
+    );
+    try std.testing.expectError(
+        error.SafetyRefused,
+        programSegment(&dual, .ra8d2, 0x02E0_76A0, &.{ 0xFF, 0xFF, 0xFF, 0xFF }, .{}),
     );
     try std.testing.expectError(
         error.SafetyRefused,

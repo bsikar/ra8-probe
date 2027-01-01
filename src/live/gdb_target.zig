@@ -178,7 +178,8 @@ pub const LiveDebugTarget = struct {
 
     fn writeMemImpl(ptr: *anyopaque, addr: u32, data: []const u8) TargetError!void {
         const self: *LiveDebugTarget = @ptrCast(@alignCast(ptr));
-        _ = safety.checkWrite(self.device, addr, data, self.policy) catch return error.InvalidAddress;
+        const decision = safety.checkWrite(self.device, addr, data, self.policy) catch return error.InvalidAddress;
+        if (decision != .allow) return error.InvalidAddress;
         self.dual.cpu0.mem.writeBytes(addr, data) catch return error.MemoryFault;
     }
 
@@ -338,7 +339,8 @@ test "LiveDebugTarget bridges dual-core GDB RSP to CoreSight SWD FPB/DWT and saf
     try io_mock.feedPacket("m22000010,4");
     try io_mock.feedPacket("Z1,2000100,2");
     try io_mock.feedPacket("Z2,22000010,4");
-    try io_mock.feedPacket("M2e076a0,4:01020304"); // GP-OTP refused!
+    try io_mock.feedPacket("M2e076a0,4:01020304"); // GP-OTP non-FF refused
+    try io_mock.feedPacket("M2e076a0,4:ffffffff"); // GP-OTP all-FF (Decision.strip) also refused
     try io_mock.feedPacket("D");
 
     try gdb.server.serveConnection(std.testing.allocator, io_mock.stream(), live_tgt.debugTarget(), .{});
@@ -346,6 +348,8 @@ test "LiveDebugTarget bridges dual-core GDB RSP to CoreSight SWD FPB/DWT and saf
     try std.testing.expect(std.mem.indexOf(u8, wire, "$m1,2#") != null);
     try std.testing.expect(std.mem.indexOf(u8, wire, "$00010c02#") != null);
     try std.testing.expect(std.mem.indexOf(u8, wire, "$78563412#") != null);
-    try std.testing.expect(std.mem.indexOf(u8, wire, "$E0E#") != null);
+    const first_err = std.mem.indexOf(u8, wire, "$E0E#").?;
+    try std.testing.expect(std.mem.indexOfPos(u8, wire, first_err + 5, "$E0E#") != null);
+    try std.testing.expect(!bus.wroteAddr(0x02E0_76A0));
     try std.testing.expectEqual(@as(u32, 0x1234_5678), bus.getWord(0x2200_0010));
 }
