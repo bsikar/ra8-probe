@@ -11,7 +11,7 @@ default:
     @echo "  just build          Build ra8_probe (ReleaseSafe)"
     @echo "  just fmt            Verify Zig source formatting"
     @echo "  just test           Run unit tests (Debug and ReleaseSafe)"
-    @echo "  just gate           Run formatting, tests, and cross-target host build"
+    @echo "  just check          Run formatting, tests, loaders, and cross-target host builds"
     @echo ""
     @echo "Run 'just --list' for the machine-readable recipe list."
 
@@ -21,15 +21,17 @@ build:
 
 # Verify Zig formatting
 fmt:
-    zig fmt --check build.zig build.zig.zon src
+    zig build fmt-check
 
 # Run unit tests in Debug and ReleaseSafe modes
 test:
     zig build test --summary all
     zig build test -Doptimize=ReleaseSafe --summary all
 
-# Run full local validation gate
-gate: fmt test
-    zig build -Dtarget=x86_64-linux
-    zig build -Dtarget=aarch64-macos
-    zig build -Dtarget=x86_64-windows
+# Run full local validation
+check: fmt test
+    zig build check-loaders
+    zig build -Dtarget=x86_64-linux -Doptimize=ReleaseSafe
+    zig build -Dtarget=aarch64-linux -Doptimize=ReleaseSafe
+    zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSafe
+    zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe

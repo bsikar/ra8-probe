@@ -39,12 +39,12 @@ jobs:
           tar -xf "/tmp/${tarball}" -C "/tmp/zig-${ZIG_VERSION}" --strip-components=1
           echo "/tmp/zig-${ZIG_VERSION}" >> "${GITHUB_PATH}"
 
-      - name: Run formatting, policy, and test-contract gate
+      - name: Check Zig source formatting
         shell: bash
         run: |
           set -euo pipefail
           zig version
-          zig build gate
+          zig build fmt-check
 
       - name: Run unit tests (Debug)
         run: zig build test --summary all

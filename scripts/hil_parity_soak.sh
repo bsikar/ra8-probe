@@ -67,7 +67,7 @@ if [[ "$PROBE_COUNT" -ge 2 ]]; then
   log "Gate 1: multi-probe ambiguity fail-closed verified (exit 4)"
 fi
 
-# Gate 3 (offline pre-SWD negative fence tests — safe to run always).
+# Gate 3 (offline pre-SWD negative fence tests -- safe to run always).
 log "Gate 3: Option-Setting / GP-OTP / ARC / DLM negative fence checks"
 require_exit 3 "$PROBE_BIN" erase --target ra8d2 --addr 0x02C9F000 --len 64 --serial "$RA8D2_SERIAL"
 require_exit 3 "$PROBE_BIN" erase --target ra8d2 --addr 0x02E076A0 --len 64 --serial "$RA8D2_SERIAL"

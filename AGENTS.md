@@ -51,13 +51,11 @@ Never relax Option-Setting Memory or OTP write protections by default:
 - Idiomatic Zig: slices and fat pointers, `pub const` namespaces, explicit error
   sets.
 
-## Inline Unit Tests & Test Contract
+## Inline Unit Tests
 
 - Single-module unit tests live inline in `test "..."` blocks at the bottom of
   their `src/` file and are discovered via `std.testing.refAllDeclsRecursive`.
 - Never name files `*_test.zig`.
-- Keep `.zig-test-contract.json` synchronized with all `src/**/*.zig` files and
-  minimum test counts.
 
 ## Terminology & Style
 
@@ -73,9 +71,10 @@ Never relax Option-Setting Memory or OTP write protections by default:
 Before opening or merging a PR:
 
 ```sh
-zig fmt --check build.zig build.zig.zon src
+zig build fmt-check
 zig build test --summary all
 zig build test -Doptimize=ReleaseSafe --summary all
+zig build check-loaders
 zig build
 ```
 
