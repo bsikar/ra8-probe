@@ -5,6 +5,7 @@
 //! top-level command parser for `ra8_probe`.
 
 const std = @import("std");
+const gdb_cmd = @import("gdb_cmd.zig");
 const image = @import("../image/root.zig");
 const parse_cmds = @import("parse_cmds.zig");
 const safety = @import("../safety.zig");
@@ -165,6 +166,17 @@ pub const BootOpts = struct {
     json: bool = false,
 };
 
+pub const GdbOpts = struct {
+    host: []const u8 = "127.0.0.1",
+    port: u16 = 2331,
+    target: ?[]const u8 = null,
+    serial: ?[]const u8 = null,
+    speed_khz: u32 = 1000,
+    once: bool = false,
+    policy: safety.Policy = .{},
+    json: bool = false,
+};
+
 pub const Command = union(enum) {
     help,
     version,
@@ -179,6 +191,7 @@ pub const Command = union(enum) {
     wake: WakeOpts,
     rtt: RttOpts,
     boot: BootOpts,
+    gdb: GdbOpts,
 };
 
 pub const usage_text =
@@ -197,6 +210,7 @@ pub const usage_text =
     \\  wake        Deep Software Standby POR recovery loop with LPSCR clear
     \\  rtt         Live non-halting SEGGER RTT scrape or --buf-symbol dump
     \\  boot        USB-CDC / SCI ROM bootloader (info, dlm, flash, erase)
+    \\  gdb         Multi-core GDB RSP server (default 127.0.0.1:2331)
     \\  targets     List supported Renesas RA targets from ra8_target_model
     \\  --version   Print version and host OS
     \\  --help      Show this help text
@@ -224,6 +238,7 @@ pub fn parse(argv: []const []const u8) ParseError!Command {
     if (std.mem.eql(u8, cmd, "wake") or std.mem.eql(u8, cmd, "recover-por")) return .{ .wake = try parse_cmds.parseWake(rest) };
     if (std.mem.eql(u8, cmd, "rtt")) return .{ .rtt = try parse_cmds.parseRtt(rest) };
     if (std.mem.eql(u8, cmd, "boot")) return .{ .boot = try parse_cmds.parseBoot(rest) };
+    if (std.mem.eql(u8, cmd, "gdb")) return .{ .gdb = try gdb_cmd.parseGdb(rest) };
     return error.UnknownCommand;
 }
 

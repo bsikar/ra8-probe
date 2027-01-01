@@ -46,6 +46,7 @@ pub const MockSession = struct {
     fail_connect_count: u32 = 0,
     inject_verify_corrupt_addr: ?u32 = null,
     now_ms: u64 = 0,
+    gdb_serve_count: u32 = 0,
     counter_hook: ?CounterHook = null,
     failure_hook: ?CounterHook = null,
     swd_wire: transport.MockSwdWire = .{},
@@ -117,6 +118,7 @@ pub const MockSession = struct {
         .runLeaseHook = runLeaseHookImpl,
         .sleepMs = sleepMsImpl,
         .nowMs = nowMsImpl,
+        .serveGdb = serveGdbImpl,
     };
 
     fn listProbesImpl(ptr: *anyopaque, alloc: std.mem.Allocator) SessionError![]transport.ProbeInfo {
@@ -307,6 +309,18 @@ pub const MockSession = struct {
 
     fn nowMsImpl(ptr: *anyopaque) u64 {
         return @as(*MockSession, @ptrCast(@alignCast(ptr))).now_ms;
+    }
+
+    fn serveGdbImpl(
+        ptr: *anyopaque,
+        _: std.mem.Allocator,
+        _: sess_mod.GdbServeRequest,
+        _: *std.Io.Writer,
+        _: *std.Io.Writer,
+    ) SessionError!void {
+        const self: *MockSession = @ptrCast(@alignCast(ptr));
+        if (!self.connected) return error.Disconnected;
+        self.gdb_serve_count += 1;
     }
 
     fn bumpU32(self: *MockSession, addr: u32, delta: u32) void {

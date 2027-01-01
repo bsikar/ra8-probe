@@ -127,6 +127,14 @@ pub const BootReceipt = struct {
     bytes: ?usize = null,
 };
 
+pub const GdbReceipt = struct {
+    status: []const u8,
+    target: []const u8,
+    host: []const u8,
+    port: u16,
+    serial: []const u8,
+};
+
 pub const TargetEntry = struct {
     id: []const u8,
     board: []const u8,

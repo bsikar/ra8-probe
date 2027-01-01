@@ -18,6 +18,7 @@ pub const gdb = @import("gdb/root.zig");
 pub const boot = @import("boot/root.zig");
 pub const rtt = @import("rtt/root.zig");
 pub const cli = @import("cli/root.zig");
+pub const live = @import("live/root.zig");
 
 pub const version = "0.1.0";
 

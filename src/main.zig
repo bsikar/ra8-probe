@@ -1,119 +1,17 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! CLI entrypoint for `ra8_probe`: injects host I/O (file reading, clock,
-//! stdout/stderr, and future M1-M4 probe backends) into `ra8_probe.cli`.
+//! CLI entrypoint for `ra8_probe`: wires native OS USB/HID/serial/TCP I/O
+//! (`live_backend.HostBackend`) into the transport-agnostic `ra8_probe.cli`.
 
 const std = @import("std");
 const probe = @import("ra8_probe");
 const host = @import("ra8_probe_host");
 
+pub const live_transport = @import("live_transport.zig");
+pub const live_backend = @import("live_backend.zig");
+
 const cli = probe.cli;
-const SessionError = cli.session.SessionError;
-
-const HostBackend = struct {
-    io: std.Io,
-
-    pub fn session(self: *HostBackend) cli.ProbeSession {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-
-    const vtable = cli.ProbeSession.VTable{
-        .listProbes = listProbesImpl,
-        .connect = connectImpl,
-        .disconnect = disconnectImpl,
-        .readInfo = readInfoImpl,
-        .readMem = readMemImpl,
-        .writeMem = writeMemImpl,
-        .programSegment = programSegmentImpl,
-        .eraseRegion = eraseRegionImpl,
-        .halt = haltImpl,
-        .resumeCore = resumeCoreImpl,
-        .reset = resetImpl,
-        .powerCycleBoard = powerCycleImpl,
-        .bootInfo = bootInfoImpl,
-        .bootDlm = bootDlmImpl,
-        .bootFlash = bootFlashImpl,
-        .bootErase = bootEraseImpl,
-        .readHostFile = readHostFileImpl,
-        .runLeaseHook = runLeaseHookImpl,
-        .sleepMs = sleepMsImpl,
-        .nowMs = nowMsImpl,
-    };
-
-    fn listProbesImpl(_: *anyopaque, alloc: std.mem.Allocator) SessionError![]probe.transport.ProbeInfo {
-        return alloc.alloc(probe.transport.ProbeInfo, 0) catch return error.OutOfMemory;
-    }
-    fn connectImpl(_: *anyopaque, _: cli.session.ConnectOpts) SessionError!probe.transport.ProbeInfo {
-        return error.ProbeNotFound;
-    }
-    fn disconnectImpl(_: *anyopaque) void {}
-    fn readInfoImpl(_: *anyopaque, _: ?probe.target.TargetInfo) SessionError!cli.session.TargetHealth {
-        return error.Disconnected;
-    }
-    fn readMemImpl(_: *anyopaque, _: u32, _: []u8) SessionError!void {
-        return error.Disconnected;
-    }
-    fn writeMemImpl(_: *anyopaque, _: u32, _: []const u8) SessionError!void {
-        return error.Disconnected;
-    }
-    fn programSegmentImpl(_: *anyopaque, _: probe.target.DeviceId, _: u32, _: []const u8) SessionError!void {
-        return error.Disconnected;
-    }
-    fn eraseRegionImpl(_: *anyopaque, _: probe.target.DeviceId, _: cli.session.EraseKind, _: ?u32, _: ?u32) SessionError!cli.session.EraseReport {
-        return error.Disconnected;
-    }
-    fn haltImpl(_: *anyopaque) SessionError!void {
-        return error.Disconnected;
-    }
-    fn resumeCoreImpl(_: *anyopaque) SessionError!void {
-        return error.Disconnected;
-    }
-    fn resetImpl(_: *anyopaque, _: bool) SessionError!void {
-        return error.Disconnected;
-    }
-    fn powerCycleImpl(_: *anyopaque) SessionError!void {
-        return error.Unsupported;
-    }
-    fn bootInfoImpl(_: *anyopaque, _: ?[]const u8) SessionError!cli.session.BootInfo {
-        return error.ProbeNotFound;
-    }
-    fn bootDlmImpl(_: *anyopaque, _: ?[]const u8, _: cli.session.BootDlmRequest) SessionError!cli.session.BootInfo {
-        return error.ProbeNotFound;
-    }
-    fn bootFlashImpl(_: *anyopaque, _: ?[]const u8, _: probe.target.DeviceId, _: u32, _: []const u8) SessionError!void {
-        return error.ProbeNotFound;
-    }
-    fn bootEraseImpl(_: *anyopaque, _: ?[]const u8, _: probe.target.DeviceId, _: ?u32, _: ?u32) SessionError!u32 {
-        return error.ProbeNotFound;
-    }
-    fn readHostFileImpl(ptr: *anyopaque, alloc: std.mem.Allocator, path: []const u8) SessionError![]u8 {
-        const self: *HostBackend = @ptrCast(@alignCast(ptr));
-        var file = std.Io.Dir.cwd().openFile(self.io, path, .{}) catch return error.FileNotFound;
-        defer file.close(self.io);
-        const st = file.stat(self.io) catch return error.IoError;
-        if (st.size > 32 * 1024 * 1024) return error.OutOfBounds;
-        const buf = alloc.alloc(u8, @intCast(st.size)) catch return error.OutOfMemory;
-        errdefer alloc.free(buf);
-        var reader = file.reader(self.io, &.{});
-        const n = reader.interface.readSliceShort(buf) catch return error.IoError;
-        return alloc.realloc(buf, n) catch return error.OutOfMemory;
-    }
-    fn runLeaseHookImpl(
-        _: *anyopaque,
-        _: []const u8,
-        _: cli.session.LeaseAction,
-        _: []const u8,
-        _: []const u8,
-        _: ?[]const u8,
-    ) SessionError!void {
-        return error.Unsupported;
-    }
-    fn sleepMsImpl(_: *anyopaque, _: u32) void {}
-    fn nowMsImpl(_: *anyopaque) u64 {
-        return 0;
-    }
-};
 
 pub fn main(init: std.process.Init) !void {
     var it = try init.minimal.args.iterateAllocator(init.gpa);
@@ -129,7 +27,8 @@ pub fn main(init: std.process.Init) !void {
     var stderr_buf: [2048]u8 = undefined;
     var stderr_writer = std.Io.File.stderr().writer(init.io, &stderr_buf);
 
-    var backend = HostBackend{ .io = init.io };
+    var backend = live_backend.HostBackend.init(init.gpa, init.io);
+    defer backend.deinit();
     const exit_code = cli.run(
         init.gpa,
         argv.items,
@@ -184,5 +83,6 @@ fn refAllDeclsRecursive(comptime T: type) void {
 }
 
 test {
+    @setEvalBranchQuota(50_000);
     refAllDeclsRecursive(@This());
 }
