@@ -6,11 +6,23 @@
   ],
   "covered_sources": [
     "src/discovery.zig",
+    "src/gdb/dispatch.zig",
+    "src/gdb/memory_map.zig",
+    "src/gdb/mock.zig",
+    "src/gdb/monitor.zig",
+    "src/gdb/packet.zig",
+    "src/gdb/root.zig",
+    "src/gdb/server.zig",
+    "src/gdb/target_xml.zig",
+    "src/gdb/threads.zig",
+    "src/gdb/types.zig",
+    "src/gdb/vflash.zig",
     "src/host/root.zig",
     "src/host/serial/linux.zig",
     "src/host/serial/macos.zig",
     "src/host/serial/root.zig",
     "src/host/serial/windows.zig",
+    "src/host/tcp.zig",
     "src/host/usb/linux.zig",
     "src/host/usb/macos.zig",
     "src/host/usb/root.zig",
@@ -40,5 +52,5 @@
     "src/target.zig",
     "src/transport.zig"
   ],
-  "minimum_tests": 55
+  "minimum_tests": 70
 }
