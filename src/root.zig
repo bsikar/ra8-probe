@@ -11,6 +11,8 @@ pub const image = @import("image/root.zig");
 pub const transport = @import("transport.zig");
 pub const swd_types = @import("swd/types.zig");
 pub const loaders = @import("loaders/root.zig");
+pub const proto = @import("proto/root.zig");
+pub const discovery = @import("discovery.zig");
 
 pub const version = "0.1.0";
 
@@ -41,7 +43,7 @@ test "ra8_target_model dual-core and single-core capabilities match blueprint" {
     try std.testing.expectEqual(@as(u8, 1), target_model.device.DeviceId.ra4t1.coreCount());
 }
 
-test "core root re-exports target, safety, image, transport, and swd_types" {
+test "core root re-exports target, safety, image, transport, swd_types, loaders, proto, and discovery" {
     try std.testing.expectEqual(@as(u32, 0x6BA0_2477), swd_types.expected_swdp_dpidr);
     try std.testing.expectEqual(@as(u32, 0x2206_0000), target.ra8e1.sram_work_area.base);
     try std.testing.expectEqual(
@@ -54,6 +56,13 @@ test "core root re-exports target, safety, image, transport, and swd_types" {
     try std.testing.expectEqual(swd_types.expected_swdp_dpidr, try w.transfer(swd_types.TransferRequest.dpRead(.reg0)));
     w.disconnect();
     try std.testing.expectEqual(image.Format.bin, image.detectFormat("raw"));
+    try std.testing.expectEqual(transport.ProbeKind.jlink_ob_usb, discovery.classifyDescriptor(.{
+        .vid = 0x1366,
+        .pid = 0x0105,
+        .interface_class = 0xFF,
+        .interface_subclass = 0xFF,
+        .interface_protocol = 0xFF,
+    }).?);
 }
 
 fn refAllDeclsRecursive(comptime T: type) void {

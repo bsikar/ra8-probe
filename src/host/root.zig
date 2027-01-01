@@ -8,6 +8,9 @@
 const builtin = @import("builtin");
 const std = @import("std");
 
+pub const usb = @import("usb/root.zig");
+pub const serial = @import("serial/root.zig");
+
 pub const HostOs = enum {
     linux,
     macos,
