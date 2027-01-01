@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const safety = @import("../safety.zig");
+const target = @import("../target.zig");
 
 /// Supported input firmware image formats.
 pub const Format = enum {
@@ -245,6 +246,44 @@ test "sortAndCoalesce orders segments, merges adjacent spans, and rejects overla
     try std.testing.expectError(error.OverlappingSegments, sortAndCoalesce(alloc, &overlap, 0));
 }
 
+fn sameProgramGroup(info: target.TargetInfo, end_addr: u32, next_addr: u32) bool {
+    if (next_addr <= end_addr) return true;
+    const gap = next_addr - end_addr;
+    if (gap < info.nv_write_granularity) return true;
+    if (info.nv_kind != .faci_flash) return false;
+    const last = end_addr - 1;
+    const sec_size: u32 = if (last -% info.code_nv.base < 0x10000) 0x2000 else 0x8000;
+    return (last & ~(sec_size - 1)) == (next_addr & ~(sec_size - 1));
+}
+
+/// Merge adjacent segments and same-sector FACI Flash segments (filling gaps
+/// with `0xFF`) so multi-segment ELFs never re-erase a sector or double-program
+/// a single 128-byte Code Flash write unit.
+pub fn coalesceForProgram(
+    alloc: std.mem.Allocator,
+    info: target.TargetInfo,
+    segs: []const Segment,
+) ![]Segment {
+    var out: std.ArrayList(Segment) = .empty;
+    errdefer freeSegments(alloc, out.items);
+    var i: usize = 0;
+    while (i < segs.len) {
+        const start = segs[i].addr;
+        var end = start + @as(u32, @intCast(segs[i].data.len));
+        var j = i + 1;
+        while (j < segs.len and sameProgramGroup(info, end, segs[j].addr)) : (j += 1) {
+            const seg_end = segs[j].addr + @as(u32, @intCast(segs[j].data.len));
+            if (seg_end > end) end = seg_end;
+        }
+        const buf = try alloc.alloc(u8, end - start);
+        @memset(buf, 0xFF);
+        for (segs[i..j]) |s| @memcpy(buf[s.addr - start ..][0..s.data.len], s.data);
+        try out.append(alloc, .{ .addr = start, .data = buf });
+        i = j;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
 test "applySafetyFence strips benign all-0xFF option segments and preserves code" {
     const alloc = std.testing.allocator;
     var segs = try alloc.alloc(Segment, 2);
@@ -265,4 +304,23 @@ test "applySafetyFence strips benign all-0xFF option segments and preserves code
     try std.testing.expectEqual(@as(usize, 4), rep.stripped_bytes);
     try std.testing.expectEqual(@as(usize, 1), img.segments.len);
     try std.testing.expectEqual(@as(u32, 0x0200_0000), img.segments[0].addr);
+}
+
+test "coalesceForProgram merges same-sector FACI segments with 0xFF gap fill" {
+    const alloc = std.testing.allocator;
+    const raw = [_]Segment{
+        .{ .addr = 0x0000_0000, .data = @constCast(&[_]u8{ 0xAA, 0xBB }) },
+        .{ .addr = 0x0000_0040, .data = @constCast(&[_]u8{ 0xCC, 0xDD }) },
+        .{ .addr = 0x0000_2000, .data = @constCast(&[_]u8{0xEE}) },
+    };
+    const merged = try coalesceForProgram(alloc, target.ra4t1, &raw);
+    defer freeSegments(alloc, merged);
+
+    try std.testing.expectEqual(@as(usize, 2), merged.len);
+    try std.testing.expectEqual(@as(u32, 0x0000_0000), merged[0].addr);
+    try std.testing.expectEqual(@as(usize, 0x42), merged[0].data.len);
+    try std.testing.expectEqual(@as(u8, 0xAA), merged[0].data[0]);
+    try std.testing.expectEqual(@as(u8, 0xFF), merged[0].data[2]);
+    try std.testing.expectEqual(@as(u8, 0xCC), merged[0].data[0x40]);
+    try std.testing.expectEqual(@as(u32, 0x0000_2000), merged[1].addr);
 }

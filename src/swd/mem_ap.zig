@@ -71,12 +71,20 @@ pub const MemAp = struct {
         return self.dp.readApReg(self.ap, self.off(types.mem_ap.cfg));
     }
 
-    /// True if `idr` identifies an Arm MEM-AP (Class 0x8, AHB/AHB3/AHB5/AXI).
+    /// True if `idr` identifies an Arm MEM-AP (Class 0x8, AHB/AHB3/AHB5/APB/AXI).
     pub fn isMemApIdr(idr: u32) bool {
-        if (idr == 0) return false;
+        if (idr == 0 or idr == 0xFFFF_FFFF) return false;
         const ap_class: u4 = @truncate((idr >> 13) & 0xF);
         const ap_type: u4 = @truncate(idr & 0xF);
         return ap_class == 0x8 and ap_type != 0;
+    }
+
+    /// True if `idr` identifies a Cortex-M AHB3/AHB5 MEM-AP (Type 0x1 or 0x5),
+    /// excluding debug APB-AP (Type 0x2) which faults on SCS `0xE000_ED00`.
+    pub fn isAhbMemApIdr(idr: u32) bool {
+        if (!isMemApIdr(idr)) return false;
+        const ap_type: u4 = @truncate(idr & 0xF);
+        return ap_type == 0x1 or ap_type == 0x5;
     }
 
     pub fn setCsw(self: *MemAp, size: types.AccessSize, auto_inc: bool) SwdError!void {

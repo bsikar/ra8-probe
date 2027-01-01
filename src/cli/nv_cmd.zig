@@ -41,9 +41,7 @@ pub fn cmdFlash(
     }
     cmds.clearLowPowerIfRa8(sess, info) catch |e| return cmds.failSession(err_out, "flash lpscr", e);
 
-    for (fenced.image.segments) |seg| {
-        sess.programSegment(info.id, seg.addr, seg.data) catch |e| return cmds.failSession(err_out, "flash program", e);
-    }
+    if (cmds.programSegments(alloc, sess, info, fenced.image.segments, "flash program", err_out)) |code| return code;
     if (opts.verify) {
         const mismatch = cmds.verifySegments(alloc, sess, fenced.image.segments) catch |e| {
             return cmds.failSession(err_out, "flash verify", e);

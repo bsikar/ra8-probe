@@ -233,11 +233,7 @@ fn flashAndVerify(
     err_out: *std.Io.Writer,
 ) ?ExitCode {
     cmds.clearLowPowerIfRa8(sess, info) catch |e| return cmds.failSession(err_out, "memprobe lpscr", e);
-    for (segments) |seg| {
-        sess.programSegment(info.id, seg.addr, seg.data) catch |e| {
-            return cmds.failSession(err_out, "memprobe flash", e);
-        };
-    }
+    if (cmds.programSegments(alloc, sess, info, segments, "memprobe flash", err_out)) |code| return code;
     const mismatch = cmds.verifySegments(alloc, sess, segments) catch |e| {
         return cmds.failSession(err_out, "memprobe verify", e);
     };

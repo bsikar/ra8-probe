@@ -80,7 +80,7 @@ pub const DebugPort = struct {
             try self.wire.swjSequence(@intCast(jtag_to_swd_seq.len * 8), &jtag_to_swd_seq);
         }
         self.dpidr = try self.readDpidr();
-        try self.clearStickyErrors();
+        try self.abortAndClear();
         try self.powerUp();
         return self.dpidr;
     }
@@ -113,6 +113,13 @@ pub const DebugPort = struct {
         try self.writeAbort(types.Abort.clear_all);
     }
 
+    /// Cancel any stalled MEM-AP transfer (`DAPABORT`) and clear all sticky flags.
+    pub fn abortAndClear(self: *DebugPort) SwdError!void {
+        var ab = types.Abort.clear_all;
+        ab.dapabort = true;
+        try self.writeAbort(ab);
+    }
+
     pub fn select(self: *DebugPort, sel: types.Select) SwdError!void {
         const raw = sel.toRaw();
         if (self.select_cache) |cached| {
@@ -143,9 +150,11 @@ pub const DebugPort = struct {
         _ = try self.transferWithRetry(TransferRequest.dpWrite(.reg4, cs.toRaw()));
     }
 
-    /// Assert `CDBGPWRUPREQ` and `CSYSPWRUPREQ` and wait for both ACKs.
+    /// Assert `ORUNDETECT`, `CDBGPWRUPREQ`, and `CSYSPWRUPREQ` and wait for both ACKs.
+    /// `ORUNDETECT` keeps batched SWD wires (J-Link `0xCF` / CMSIS-DAP) line-synced
+    /// through `WAIT` and `FAULT` responses instead of dropping into `ACK=0b111`.
     pub fn powerUp(self: *DebugPort) SwdError!void {
-        try self.writeCtrlStat(.{ .cdbgpwrupreq = true, .csyspwrupreq = true });
+        try self.writeCtrlStat(.{ .orundetect = true, .cdbgpwrupreq = true, .csyspwrupreq = true });
         for (0..self.power_poll_limit) |_| {
             const st = try self.readCtrlStat();
             if (st.cdbgpwrupack and st.csyspwrupack) return;
@@ -229,19 +238,43 @@ pub const DebugPort = struct {
         while (true) {
             return self.wire.transfer(req) catch |err| switch (err) {
                 error.AckWait => {
-                    if (attempts >= self.max_wait_retries) return error.Timeout;
+                    if (attempts >= self.max_wait_retries) {
+                        self.select_cache = null;
+                        self.abortAndClear() catch self.resyncAndAbort();
+                        return error.Timeout;
+                    }
+                    // Clear STICKYORUN set by ORUNDETECT=1 on WAIT before retrying.
+                    self.writeAbort(.{ .orunerrclr = true }) catch self.resyncAndAbort();
                     attempts += 1;
                     continue;
                 },
                 error.AckFault => return self.recoverStickyFault(),
+                error.ProtocolError => {
+                    self.resyncAndAbort();
+                    return error.ProtocolError;
+                },
                 else => return err,
             };
         }
     }
 
+    fn resyncAndAbort(self: *DebugPort) void {
+        self.select_cache = null;
+        self.wire.swjSequence(@intCast(line_reset_seq.len * 8), &line_reset_seq) catch {};
+        _ = self.wire.transfer(TransferRequest.dpRead(.reg0)) catch {};
+        self.abortAndClear() catch {};
+    }
+
     fn recoverStickyFault(self: *DebugPort) SwdError!u32 {
         self.select_cache = null;
-        const raw_st = self.wire.transfer(TransferRequest.dpRead(.reg4)) catch 0;
+        // On batched SWD wires (e.g. J-Link 0xCF) with ORUNDETECT=0, a FAULT
+        // during a read leaves SWDIO floating high through the 32-bit phase,
+        // putting the SW-DP into line-reset-required state. Re-sync if needed.
+        const raw_st = self.wire.transfer(TransferRequest.dpRead(.reg4)) catch blk: {
+            self.wire.swjSequence(@intCast(line_reset_seq.len * 8), &line_reset_seq) catch break :blk 0;
+            _ = self.wire.transfer(TransferRequest.dpRead(.reg0)) catch break :blk 0;
+            break :blk self.wire.transfer(TransferRequest.dpRead(.reg4)) catch 0;
+        };
         const st = types.CtrlStat.fromRaw(raw_st);
         self.clearStickyErrors() catch {};
         if (st.stickyorun) return error.StickyOverrun;

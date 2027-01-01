@@ -50,6 +50,9 @@ pub const JlinkUsb = struct {
     is_ob_ra4m2: bool = false,
     version_buf: [128]u8 = @splat(0),
     version_len: usize = 0,
+    rx_stash: [512]u8 = @splat(0),
+    rx_head: usize = 0,
+    rx_tail: usize = 0,
 
     pub fn init(packet_io: wire.PacketTransport) JlinkUsb {
         return .{ .packet_io = packet_io };
@@ -170,10 +173,10 @@ pub const JlinkUsb = struct {
         @memcpy(tx[4 + byte_len .. 4 + 2 * byte_len], bs.dataBytes());
         _ = self.packet_io.write(tx[0 .. 4 + 2 * byte_len], self.timeout_ms) catch |e| return wire.mapPacketError(e);
 
-        try self.readExact(rx_out[0..byte_len]);
-        var status_byte: [1]u8 = undefined;
-        try self.readExact(&status_byte);
-        if (status_byte[0] != 0) return error.ProtocolError;
+        var rx_frame: [jlink_swd.max_bytes + 1]u8 = undefined;
+        try self.readExact(rx_frame[0 .. byte_len + 1]);
+        if (rx_frame[byte_len] != 0) return error.ProtocolError;
+        @memcpy(rx_out[0..byte_len], rx_frame[0..byte_len]);
         return rx_out[0..byte_len];
     }
 
@@ -201,6 +204,8 @@ pub const JlinkUsb = struct {
     }
 
     fn drainStaleIn(self: *JlinkUsb) void {
+        self.rx_head = 0;
+        self.rx_tail = 0;
         var junk: [512]u8 = undefined;
         for (0..4) |_| {
             const n = self.packet_io.read(&junk, 20) catch return;
@@ -213,25 +218,32 @@ pub const JlinkUsb = struct {
         try self.readExact(rx);
     }
 
-    /// Requests `rem + 1` bytes when `rem % mps == 0` so J-Link OB endpoints
-    /// do not wedge waiting for a zero-length packet.
+    /// Reads exact byte count using MPS-rounded bulk-IN buffers (avoiding Linux
+    /// xHCI `EOVERFLOW` when a probe coalesces payload + status in one packet)
+    /// and stashing any trailing bytes for subsequent reads.
     fn readExact(self: *JlinkUsb, out: []u8) swd_types.SwdError!void {
         const mps: usize = @max(@as(usize, 1), self.packet_io.maxPacketSize());
         var got: usize = 0;
         while (got < out.len) {
-            const rem = out.len - got;
-            if (rem % mps == 0 and rem <= 512) {
-                var tmp: [513]u8 = undefined;
-                const n = self.packet_io.read(tmp[0 .. rem + 1], self.timeout_ms) catch |e| return wire.mapPacketError(e);
-                if (n == 0) return error.ProtocolError;
-                const take = @min(n, rem);
-                @memcpy(out[got .. got + take], tmp[0..take]);
+            if (self.rx_head < self.rx_tail) {
+                const avail = self.rx_tail - self.rx_head;
+                const take = @min(avail, out.len - got);
+                @memcpy(out[got .. got + take], self.rx_stash[self.rx_head .. self.rx_head + take]);
+                self.rx_head += take;
+                if (self.rx_head == self.rx_tail) {
+                    self.rx_head = 0;
+                    self.rx_tail = 0;
+                }
                 got += take;
-            } else {
-                const n = self.packet_io.read(out[got..], self.timeout_ms) catch |e| return wire.mapPacketError(e);
-                if (n == 0) return error.ProtocolError;
-                got += n;
+                continue;
             }
+            const rem = out.len - got;
+            const rounded = ((rem + mps - 1) / mps) * mps;
+            const ask = @min(rounded, self.rx_stash.len);
+            const n = self.packet_io.read(self.rx_stash[0..ask], self.timeout_ms) catch |e| return wire.mapPacketError(e);
+            if (n == 0) return error.ProtocolError;
+            self.rx_head = 0;
+            self.rx_tail = n;
         }
     }
 

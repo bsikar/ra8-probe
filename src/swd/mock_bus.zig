@@ -168,7 +168,7 @@ pub const MockSwdBus = struct {
     fn transferImpl(ptr: *anyopaque, req: TransferRequest) SwdError!u32 {
         const self: *MockSwdBus = @ptrCast(@alignCast(ptr));
         if (!self.connected) return error.Disconnected;
-        if (self.inject_wait_count > 0) {
+        if (self.inject_wait_count > 0 and !(req.port == .dp and req.addr == 0x0)) {
             self.inject_wait_count -= 1;
             return error.AckWait;
         }
