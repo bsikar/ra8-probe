@@ -258,9 +258,7 @@ fn cmdWake(
     sess.halt() catch |e| return failSession(err_out, "wake halt", e);
     clearLowPowerIfRa8(sess, info) catch |e| return failSession(err_out, "wake lpscr", e);
     if (recovery) |rec| {
-        for (rec.image.segments) |seg| {
-            sess.programSegment(info.id, seg.addr, seg.data) catch |e| return failSession(err_out, "wake flash", e);
-        }
+        if (programSegments(alloc, sess, info, rec.image.segments, "wake flash", err_out)) |code| return code;
         const mm = verifySegments(alloc, sess, rec.image.segments) catch |e| return failSession(err_out, "wake verify", e);
         if (mm != null) return .verify_failed;
     }
@@ -310,6 +308,24 @@ pub fn clearLowPowerIfRa8(sess: sess_mod.ProbeSession, info: target.TargetInfo) 
 }
 
 /// Read back every segment byte-for-byte, returning the first mismatch if any.
+pub fn programSegments(
+    alloc: std.mem.Allocator,
+    sess: sess_mod.ProbeSession,
+    info: target.TargetInfo,
+    segs: []const image.Segment,
+    ctx: []const u8,
+    err_out: *std.Io.Writer,
+) ?ExitCode {
+    const merged = image.segment.coalesceForProgram(alloc, info, segs) catch |e| {
+        return failSession(err_out, ctx, if (e == error.OutOfMemory) error.OutOfMemory else error.IoError);
+    };
+    defer image.segment.freeSegments(alloc, merged);
+    for (merged) |seg| {
+        sess.programSegment(info.id, seg.addr, seg.data) catch |e| return failSession(err_out, ctx, e);
+    }
+    return null;
+}
+
 pub fn verifySegments(
     alloc: std.mem.Allocator,
     sess: sess_mod.ProbeSession,

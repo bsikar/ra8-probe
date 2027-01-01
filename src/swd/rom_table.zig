@@ -120,11 +120,11 @@ pub fn walkRomTable(mem: *MemAp, table_base: u32, depth: u8, out: *DiscoveredCor
 
         const signed_off: i32 = @bitCast(entry & 0xFFFF_F000);
         const child_base: u32 = @bitCast(@as(i32, @bitCast(table_base)) +% signed_off);
-        const child_id = try readComponentId(mem, child_base);
+        const child_id = readComponentId(mem, child_base) catch continue;
         if (!child_id.isValidPreamble()) continue;
 
         if (child_id.cidClass() == class_rom_v1 or child_id.isClass9RomTable()) {
-            try walkRomTable(mem, child_base, depth + 1, out);
+            walkRomTable(mem, child_base, depth + 1, out) catch {};
         } else {
             classifyComponent(child_base, child_id, out);
         }
@@ -150,19 +150,22 @@ fn classifyComponent(base: u32, id: ComponentId, out: *DiscoveredCore) void {
 /// and read `SCB.CPUID` to identify all CPU cores (e.g. CM85 + CM33 on RA8D2).
 pub fn scanAps(dp: *DebugPort, max_aps: u8) SwdError!ScanResult {
     var result = ScanResult{};
+    const saved_wait = dp.max_wait_retries;
+    defer dp.max_wait_retries = saved_wait;
+    dp.max_wait_retries = @min(saved_wait, 4);
     for (0..max_aps) |idx_usize| {
         const ap_idx: u8 = @intCast(idx_usize);
         const ap = types.ApAddress{ .v1 = ap_idx };
         var mem = MemAp.init(dp, ap);
-        const idr = try mem.readIdr();
-        if (!MemAp.isMemApIdr(idr)) continue;
+        const idr = mem.readIdr() catch continue;
+        if (!MemAp.isAhbMemApIdr(idr)) continue;
         result.mem_ap_count += 1;
 
-        const base_reg = try mem.readBase();
+        const base_reg = mem.readBase() catch continue;
         var core = DiscoveredCore{ .ap = ap };
         if ((base_reg & 0x1) != 0 and base_reg != 0xFFFF_FFFF) {
             core.rom_base = base_reg & 0xFFFF_F000;
-            try walkRomTable(&mem, core.rom_base, 0, &core);
+            walkRomTable(&mem, core.rom_base, 0, &core) catch {};
         }
 
         const scs = core.scs_base orelse tm.bus.core_scs_base;

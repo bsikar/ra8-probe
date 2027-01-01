@@ -11,17 +11,28 @@ const mmio = @import("mmio.zig");
 
 const Bus = mmio.Bus;
 
-pub const faci_cmd_addr: u32 = 0x407E_0000;
-pub const faci_reg_base: u32 = 0x407F_E000;
+pub const default_faci_cmd_addr: u32 = 0x407E_0000;
+pub const default_faci_reg_base: u32 = 0x407F_E000;
+pub const default_fwepror_addr: u32 = 0x4001_E416;
+
+pub const RegOff = struct {
+    pub const fastat: u32 = 0x10;
+    pub const fsaddr: u32 = 0x30;
+    pub const feaddr: u32 = 0x34;
+    pub const fmeprot: u32 = 0x44;
+    pub const fstatr: u32 = 0x80;
+    pub const fentryr: u32 = 0x84;
+    pub const fpckar: u32 = 0xE4;
+};
 
 pub const Reg = struct {
-    pub const fastat: u32 = faci_reg_base + 0x10;
-    pub const fsaddr: u32 = faci_reg_base + 0x30;
-    pub const feaddr: u32 = faci_reg_base + 0x34;
-    pub const fmeprot: u32 = faci_reg_base + 0x44;
-    pub const fstatr: u32 = faci_reg_base + 0x80;
-    pub const fentryr: u32 = faci_reg_base + 0x84;
-    pub const fpckar: u32 = faci_reg_base + 0xE4;
+    pub const fastat: u32 = default_faci_reg_base + RegOff.fastat;
+    pub const fsaddr: u32 = default_faci_reg_base + RegOff.fsaddr;
+    pub const feaddr: u32 = default_faci_reg_base + RegOff.feaddr;
+    pub const fmeprot: u32 = default_faci_reg_base + RegOff.fmeprot;
+    pub const fstatr: u32 = default_faci_reg_base + RegOff.fstatr;
+    pub const fentryr: u32 = default_faci_reg_base + RegOff.fentryr;
+    pub const fpckar: u32 = default_faci_reg_base + RegOff.fpckar;
 };
 
 pub const Cmd = struct {
@@ -34,13 +45,15 @@ pub const Cmd = struct {
 
 pub const fmeprot_unlock: u16 = 0xD900;
 pub const fmeprot_lock: u16 = 0xD901;
+pub const fwepror_permit: u8 = 0x01;
+pub const fwepror_prohibit: u8 = 0x02;
 pub const fentryr_read: u16 = 0xAA00;
 pub const fentryr_code_pe: u16 = 0xAA01;
 pub const fentryr_data_pe: u16 = 0xAA80;
 pub const fentryr_pe_mask: u16 = 0x0081;
 pub const fpckar_key: u16 = 0x1E00;
 
-pub const fastat_cmdlk: u8 = 0x40;
+pub const fastat_cmdlk: u8 = 0x10;
 pub const fstatr_frdy: u32 = 0x0000_8000;
 pub const fstatr_err_mask: u32 = 0x00F0_7040;
 
@@ -57,6 +70,9 @@ pub const mode_poll_limit: u32 = 0x0001_0000;
 pub const Region = enum { code, data };
 
 pub const Config = struct {
+    cmd_addr: u32 = default_faci_cmd_addr,
+    reg_base: u32 = default_faci_reg_base,
+    fwepror_addr: u32 = default_fwepror_addr,
     code_base: u32,
     code_size: u32,
     code_low_limit: u32,
@@ -98,57 +114,60 @@ pub fn sectorSizeAt(comptime cfg: Config, adr: u32) ?u32 {
     };
 }
 
-fn waitFrdy(limit: u32) u32 {
+fn waitFrdy(comptime cfg: Config, limit: u32) u32 {
     var i: u32 = 0;
     while (i < limit) : (i += 1) {
-        if ((Bus.read32(Reg.fstatr) & fstatr_frdy) != 0) return flm.Status.ok;
+        if ((Bus.read32(cfg.reg_base + RegOff.fstatr) & fstatr_frdy) != 0) return flm.Status.ok;
     }
     return flm.Status.err_timeout;
 }
 
-fn clearErrors() u32 {
-    if ((Bus.read8(Reg.fastat) & fastat_cmdlk) != 0) {
-        Bus.write8(faci_cmd_addr, Cmd.status_clear);
-        if (waitFrdy(mode_poll_limit) != flm.Status.ok) {
-            Bus.write8(faci_cmd_addr, Cmd.forced_stop);
-            return waitFrdy(mode_poll_limit);
+fn clearErrors(comptime cfg: Config) u32 {
+    if ((Bus.read8(cfg.reg_base + RegOff.fastat) & fastat_cmdlk) != 0) {
+        Bus.write8(cfg.cmd_addr, Cmd.status_clear);
+        if (waitFrdy(cfg, mode_poll_limit) != flm.Status.ok) {
+            Bus.write8(cfg.cmd_addr, Cmd.forced_stop);
+            return waitFrdy(cfg, mode_poll_limit);
         }
     }
     return flm.Status.ok;
 }
 
-fn enterMode(mode_cmd: u16, expect_bits: u16) u32 {
-    Bus.write16(Reg.fentryr, mode_cmd);
+fn enterMode(comptime cfg: Config, mode_cmd: u16, expect_bits: u16) u32 {
+    Bus.write16(cfg.reg_base + RegOff.fentryr, mode_cmd);
     var i: u32 = 0;
     while (i < mode_poll_limit) : (i += 1) {
-        if ((Bus.read16(Reg.fentryr) & fentryr_pe_mask) == expect_bits) return flm.Status.ok;
+        if ((Bus.read16(cfg.reg_base + RegOff.fentryr) & fentryr_pe_mask) == expect_bits) return flm.Status.ok;
     }
     return flm.Status.err_timeout;
 }
 
-fn exitPeMode() u32 {
-    _ = waitFrdy(mode_poll_limit);
-    if ((Bus.read8(Reg.fastat) & fastat_cmdlk) != 0) {
-        Bus.write8(faci_cmd_addr, Cmd.forced_stop);
-        _ = waitFrdy(mode_poll_limit);
-        Bus.write8(faci_cmd_addr, Cmd.status_clear);
-        _ = waitFrdy(mode_poll_limit);
+fn exitPeMode(comptime cfg: Config) u32 {
+    _ = waitFrdy(cfg, mode_poll_limit);
+    if ((Bus.read8(cfg.reg_base + RegOff.fastat) & fastat_cmdlk) != 0) {
+        Bus.write8(cfg.cmd_addr, Cmd.forced_stop);
+        _ = waitFrdy(cfg, mode_poll_limit);
+        Bus.write8(cfg.cmd_addr, Cmd.status_clear);
+        _ = waitFrdy(cfg, mode_poll_limit);
     }
-    const err = enterMode(fentryr_read, 0);
-    Bus.write16(Reg.fmeprot, fmeprot_lock);
+    const err = enterMode(cfg, fentryr_read, 0);
+    Bus.write16(cfg.reg_base + RegOff.fmeprot, fmeprot_lock);
+    Bus.write8(cfg.fwepror_addr, fwepror_prohibit);
     return err;
 }
 
-fn enterPeMode(region: Region) u32 {
+fn enterPeMode(comptime cfg: Config, region: Region) u32 {
+    Bus.write8(cfg.fwepror_addr, fwepror_permit);
     if (region == .code) {
-        Bus.write16(Reg.fmeprot, fmeprot_unlock);
-        const err = enterMode(fentryr_code_pe, 0x0001);
+        Bus.write16(cfg.reg_base + RegOff.fmeprot, fmeprot_unlock);
+        const err = enterMode(cfg, fentryr_code_pe, 0x0001);
         if (err != flm.Status.ok) return err;
+        Bus.write16(cfg.reg_base + RegOff.fmeprot, fmeprot_unlock);
     } else {
-        const err = enterMode(fentryr_data_pe, 0x0080);
+        const err = enterMode(cfg, fentryr_data_pe, 0x0080);
         if (err != flm.Status.ok) return err;
     }
-    return clearErrors();
+    return clearErrors(cfg);
 }
 
 fn invalidateCaches(comptime has_cache_maint: bool, adr: u32, len: u32) void {
@@ -176,14 +195,14 @@ fn invalidateCaches(comptime has_cache_maint: bool, adr: u32, len: u32) void {
     }
 }
 
-fn checkStatusAndRecover() u32 {
-    const st = Bus.read32(Reg.fstatr);
-    const fa = Bus.read8(Reg.fastat);
+fn checkStatusAndRecover(comptime cfg: Config) u32 {
+    const st = Bus.read32(cfg.reg_base + RegOff.fstatr);
+    const fa = Bus.read8(cfg.reg_base + RegOff.fastat);
     if ((st & fstatr_err_mask) != 0 or (fa & fastat_cmdlk) != 0) {
-        Bus.write8(faci_cmd_addr, Cmd.forced_stop);
-        _ = waitFrdy(mode_poll_limit);
-        Bus.write8(faci_cmd_addr, Cmd.status_clear);
-        _ = waitFrdy(mode_poll_limit);
+        Bus.write8(cfg.cmd_addr, Cmd.forced_stop);
+        _ = waitFrdy(cfg, mode_poll_limit);
+        Bus.write8(cfg.cmd_addr, Cmd.status_clear);
+        _ = waitFrdy(cfg, mode_poll_limit);
         return flm.Status.err_hw_fault;
     }
     return flm.Status.ok;
@@ -192,16 +211,16 @@ fn checkStatusAndRecover() u32 {
 pub fn init(comptime cfg: Config, adr: u32, clk: u32, fnc: u32) u32 {
     _ = adr;
     _ = fnc;
-    const exit_err = exitPeMode();
+    const exit_err = exitPeMode(cfg);
     if (exit_err != flm.Status.ok) return exit_err;
     const mhz: u16 = if (clk == 0) cfg.default_fclk_mhz else @intCast(@min(@max(clk / 1_000_000, 1), 60));
-    Bus.write16(Reg.fpckar, fpckar_key | mhz);
+    Bus.write16(cfg.reg_base + RegOff.fpckar, fpckar_key | mhz);
     return flm.Status.ok;
 }
 
 pub fn uninit(comptime cfg: Config, fnc: u32) u32 {
     _ = fnc;
-    const err = exitPeMode();
+    const err = exitPeMode(cfg);
     invalidateCaches(cfg.has_cache_maint, cfg.code_base, 0);
     return err;
 }
@@ -211,14 +230,14 @@ pub fn eraseSector(comptime cfg: Config, adr: u32) u32 {
     const blk_sz = sectorSizeAt(cfg, adr) orelse return flm.Status.err_alignment;
     const irq = Bus.irqDisable();
     defer Bus.irqRestore(irq);
-    const enter_err = enterPeMode(region);
+    const enter_err = enterPeMode(cfg, region);
     if (enter_err != flm.Status.ok) return enter_err;
-    Bus.write32(Reg.fsaddr, adr);
-    Bus.write8(faci_cmd_addr, Cmd.block_erase);
-    Bus.write8(faci_cmd_addr, Cmd.confirm);
-    const wait_err = waitFrdy(poll_limit);
-    const st_err = if (wait_err == flm.Status.ok) checkStatusAndRecover() else wait_err;
-    const exit_err = exitPeMode();
+    Bus.write32(cfg.reg_base + RegOff.fsaddr, adr);
+    Bus.write8(cfg.cmd_addr, Cmd.block_erase);
+    Bus.write8(cfg.cmd_addr, Cmd.confirm);
+    const wait_err = waitFrdy(cfg, poll_limit);
+    const st_err = if (wait_err == flm.Status.ok) checkStatusAndRecover(cfg) else wait_err;
+    const exit_err = exitPeMode(cfg);
     if (region == .code) invalidateCaches(cfg.has_cache_maint, adr, blk_sz);
     return if (st_err != flm.Status.ok) st_err else exit_err;
 }
@@ -229,26 +248,26 @@ pub fn programPage(comptime cfg: Config, adr: u32, sz: u32, buf: [*]const u8) u3
     if ((adr & (unit - 1)) != 0 or (sz & (unit - 1)) != 0) return flm.Status.err_alignment;
     const irq = Bus.irqDisable();
     defer Bus.irqRestore(irq);
-    const enter_err = enterPeMode(region);
+    const enter_err = enterPeMode(cfg, region);
     if (enter_err != flm.Status.ok) return enter_err;
     const count_hw: u8 = @intCast(unit / 2);
     var off: u32 = 0;
     var prog_err: u32 = flm.Status.ok;
     while (off < sz) : (off += unit) {
-        Bus.write32(Reg.fsaddr, adr + off);
-        Bus.write8(faci_cmd_addr, Cmd.program);
-        Bus.write8(faci_cmd_addr, count_hw);
+        Bus.write32(cfg.reg_base + RegOff.fsaddr, adr + off);
+        Bus.write8(cfg.cmd_addr, Cmd.program);
+        Bus.write8(cfg.cmd_addr, count_hw);
         var hw: u32 = 0;
         while (hw < count_hw) : (hw += 1) {
             const idx = off + hw * 2;
-            Bus.write16(faci_cmd_addr, @as(u16, buf[idx]) | (@as(u16, buf[idx + 1]) << 8));
+            Bus.write16(cfg.cmd_addr, @as(u16, buf[idx]) | (@as(u16, buf[idx + 1]) << 8));
         }
-        Bus.write8(faci_cmd_addr, Cmd.confirm);
-        const w_err = waitFrdy(poll_limit);
-        prog_err = if (w_err == flm.Status.ok) checkStatusAndRecover() else w_err;
+        Bus.write8(cfg.cmd_addr, Cmd.confirm);
+        const w_err = waitFrdy(cfg, poll_limit);
+        prog_err = if (w_err == flm.Status.ok) checkStatusAndRecover(cfg) else w_err;
         if (prog_err != flm.Status.ok) break;
     }
-    const exit_err = exitPeMode();
+    const exit_err = exitPeMode(cfg);
     if (region == .code) invalidateCaches(cfg.has_cache_maint, adr, sz);
     return if (prog_err != flm.Status.ok) prog_err else exit_err;
 }
@@ -264,6 +283,8 @@ pub fn verify(comptime cfg: Config, adr: u32, sz: u32, buf: [*]const u8) u32 {
 
 /// Host test FACI peripheral simulator wired into `mmio.MockBus.write_hook`.
 pub const MockFaci = struct {
+    cmd_addr: u32 = default_faci_cmd_addr,
+    reg_base: u32 = default_faci_reg_base,
     phase: enum { idle, prog_count, prog_data, confirm_prog, confirm_erase } = .idle,
     fentryr: u16 = 0,
     fmeprot: u16 = 1,
@@ -281,26 +302,27 @@ pub const MockFaci = struct {
     pub fn install(self: *MockFaci, bus: *mmio.MockBus) void {
         bus.user_ctx = self;
         bus.write_hook = onWrite;
-        bus.setReg(Reg.fstatr, fstatr_frdy);
-        bus.setReg(Reg.fastat, 0);
-        bus.setReg(Reg.fentryr, 0);
-        bus.setReg(Reg.fmeprot, 1);
+        bus.setReg(self.reg_base + RegOff.fstatr, fstatr_frdy);
+        bus.setReg(self.reg_base + RegOff.fastat, 0);
+        bus.setReg(self.reg_base + RegOff.fentryr, 0);
+        bus.setReg(self.reg_base + RegOff.fmeprot, 1);
     }
 
     fn onWrite(bus: *mmio.MockBus, addr: u32, width: u8, val: u32) void {
         const self: *MockFaci = @ptrCast(@alignCast(bus.user_ctx.?));
-        switch (addr) {
-            Reg.fmeprot => if ((val >> 8) == 0xD9) {
+        if (addr == self.cmd_addr) return self.handleCmd(bus, width, val);
+        if (addr < self.reg_base) return;
+        switch (addr - self.reg_base) {
+            RegOff.fmeprot => if ((val >> 8) == 0xD9) {
                 self.fmeprot = @truncate(val & 1);
-                bus.setReg(Reg.fmeprot, self.fmeprot);
+                bus.setReg(self.reg_base + RegOff.fmeprot, self.fmeprot);
             },
-            Reg.fentryr => if ((val >> 8) == 0xAA) {
+            RegOff.fentryr => if ((val >> 8) == 0xAA) {
                 self.fentryr = @truncate(val & fentryr_pe_mask);
-                bus.setReg(Reg.fentryr, self.fentryr);
+                bus.setReg(self.reg_base + RegOff.fentryr, self.fentryr);
                 if (self.fentryr == 0) self.phase = .idle;
             },
-            Reg.fsaddr => self.fsaddr = val,
-            faci_cmd_addr => self.handleCmd(bus, width, val),
+            RegOff.fsaddr => self.fsaddr = val,
             else => {},
         }
     }
@@ -308,8 +330,8 @@ pub const MockFaci = struct {
     fn handleCmd(self: *MockFaci, bus: *mmio.MockBus, width: u8, val: u32) void {
         const byte: u8 = @truncate(val);
         if (self.phase == .idle and (byte == Cmd.status_clear or byte == Cmd.forced_stop)) {
-            bus.setReg(Reg.fastat, 0);
-            bus.setReg(Reg.fstatr, fstatr_frdy);
+            bus.setReg(self.reg_base + RegOff.fastat, 0);
+            bus.setReg(self.reg_base + RegOff.fstatr, fstatr_frdy);
             return;
         }
         switch (self.phase) {
@@ -335,26 +357,26 @@ pub const MockFaci = struct {
 
     fn finishErase(self: *MockFaci, bus: *mmio.MockBus, byte: u8) void {
         self.phase = .idle;
-        if (byte != Cmd.confirm or self.inject_error) return fail(bus);
+        if (byte != Cmd.confirm or self.inject_error) return fail(self, bus);
         const is_code = (self.fentryr & 1) != 0;
         const blk: u32 = if (is_code) (if (self.fsaddr - self.code_base < self.code_low_limit) 0x2000 else 0x8000) else 64;
         var off: u32 = 0;
         while (off < blk) : (off += 1) bus.writeRaw(self.fsaddr + off, 1, 0xFF);
         self.erases += 1;
-        bus.setReg(Reg.fstatr, fstatr_frdy);
+        bus.setReg(self.reg_base + RegOff.fstatr, fstatr_frdy);
     }
 
     fn finishProg(self: *MockFaci, bus: *mmio.MockBus, byte: u8) void {
         self.phase = .idle;
-        if (byte != Cmd.confirm or self.inject_error) return fail(bus);
+        if (byte != Cmd.confirm or self.inject_error) return fail(self, bus);
         for (self.prog_buf[0..self.prog_expected], 0..) |b, i| bus.writeRaw(self.fsaddr + @as(u32, @intCast(i)), 1, b);
         self.programs += 1;
-        bus.setReg(Reg.fstatr, fstatr_frdy);
+        bus.setReg(self.reg_base + RegOff.fstatr, fstatr_frdy);
     }
 
-    fn fail(bus: *mmio.MockBus) void {
-        bus.setReg(Reg.fastat, fastat_cmdlk);
-        bus.setReg(Reg.fstatr, fstatr_frdy | 0x0000_1000);
+    fn fail(self: *MockFaci, bus: *mmio.MockBus) void {
+        bus.setReg(self.reg_base + RegOff.fastat, fastat_cmdlk);
+        bus.setReg(self.reg_base + RegOff.fstatr, fstatr_frdy | 0x0000_1000);
     }
 };
 

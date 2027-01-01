@@ -107,12 +107,15 @@ pub const BitStream = struct {
 
     pub fn appendSwdRead(self: *BitStream, req: swd_types.TransferRequest) swd_types.SwdError!ReadLayout {
         try self.appendBits(true, req.swdRequestByte(), 8);
-        try self.appendTurnaround(1);
+        // J-Link EMU_CMD_HW_JTAG3 samples SWDIO at the end of each clock cycle,
+        // so target-driven ACK[0] appears at the first `dir=0` bit (bit 8),
+        // followed by DATA[0..31] at bit 11 and PARITY at bit 43.
         const ack_offset = self.bit_len;
+        try self.appendTurnaround(1);
         try self.appendTurnaround(3);
-        const data_offset = self.bit_len;
+        const data_offset = ack_offset + 3;
         try self.appendTurnaround(32);
-        const parity_offset = self.bit_len;
+        const parity_offset = data_offset + 32;
         try self.appendTurnaround(1);
         try self.appendTurnaround(1);
         try self.appendIdle(8);
@@ -125,8 +128,8 @@ pub const BitStream = struct {
 
     pub fn appendSwdWrite(self: *BitStream, req: swd_types.TransferRequest) swd_types.SwdError!WriteLayout {
         try self.appendBits(true, req.swdRequestByte(), 8);
-        try self.appendTurnaround(1);
         const ack_offset = self.bit_len;
+        try self.appendTurnaround(1);
         try self.appendTurnaround(3);
         try self.appendTurnaround(1);
         try self.appendBits(true, req.wdata, 32);

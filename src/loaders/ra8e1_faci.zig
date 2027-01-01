@@ -19,7 +19,14 @@ pub const work_area_base: u32 = 0x2206_0000;
 pub const sram_size: u32 = 0x0008_0000;
 pub const page_size: u32 = 0x0400;
 
+pub const faci_cmd_addr: u32 = 0x4010_0000;
+pub const faci_reg_base: u32 = 0x4011_E000;
+pub const fwepror_addr: u32 = 0x4001_EA54;
+
 pub const config = faci.Config{
+    .cmd_addr = faci_cmd_addr,
+    .reg_base = faci_reg_base,
+    .fwepror_addr = fwepror_addr,
     .code_base = code_flash_base,
     .code_size = code_flash_size,
     .code_low_limit = 0x0001_0000,
@@ -81,6 +88,8 @@ test "ra8e1_faci erases, programs, and verifies Code and Data Flash" {
     bus.setReg(0xE000_ED7C, 3 << 16);
 
     var sim = faci.MockFaci{
+        .cmd_addr = faci_cmd_addr,
+        .reg_base = faci_reg_base,
         .code_base = code_flash_base,
         .code_low_limit = config.code_low_limit,
         .data_base = data_flash_base,
@@ -90,14 +99,14 @@ test "ra8e1_faci erases, programs, and verifies Code and Data Flash" {
     defer mmio.attachMock(null);
 
     try std.testing.expectEqual(flm.Status.ok, init(code_flash_base, 60_000_000, 1));
-    try std.testing.expect(bus.findWrite(faci.Reg.fpckar, 0x1E00 | 60) != null);
+    try std.testing.expect(bus.findWrite(faci_reg_base + faci.RegOff.fpckar, 0x1E00 | 60) != null);
 
     try std.testing.expectEqual(flm.Status.ok, eraseSector(code_flash_base));
     try std.testing.expectEqual(@as(u32, 1), sim.erases);
     try std.testing.expectEqual(@as(u8, 0xFF), code_mem[0]);
     try std.testing.expectEqual(@as(u8, 0xFF), code_mem[0x1FFF]);
-    try std.testing.expect(bus.findWrite(faci.Reg.fmeprot, faci.fmeprot_unlock) != null);
-    try std.testing.expect(bus.findWrite(faci.Reg.fentryr, faci.fentryr_code_pe) != null);
+    try std.testing.expect(bus.findWrite(faci_reg_base + faci.RegOff.fmeprot, faci.fmeprot_unlock) != null);
+    try std.testing.expect(bus.findWrite(faci_reg_base + faci.RegOff.fentryr, faci.fentryr_code_pe) != null);
     try std.testing.expect(bus.findWrite(0xE000_EF50, 0) != null);
 
     var page: [128]u8 = undefined;
@@ -146,6 +155,8 @@ test "ra8e1_faci recovers from FACI hardware fault via forced stop and status cl
     var code_mem: [256]u8 = @splat(0xFF);
     bus.mapWindow(code_flash_base, &code_mem);
     var sim = faci.MockFaci{
+        .cmd_addr = faci_cmd_addr,
+        .reg_base = faci_reg_base,
         .code_base = code_flash_base,
         .code_low_limit = config.code_low_limit,
         .data_base = data_flash_base,
@@ -157,7 +168,7 @@ test "ra8e1_faci recovers from FACI hardware fault via forced stop and status cl
 
     const page: [128]u8 = @splat(0x12);
     try std.testing.expectEqual(flm.Status.err_hw_fault, programPage(code_flash_base, 128, &page));
-    try std.testing.expect(bus.findWrite(faci.faci_cmd_addr, faci.Cmd.forced_stop) != null);
-    try std.testing.expect(bus.findWrite(faci.faci_cmd_addr, faci.Cmd.status_clear) != null);
-    try std.testing.expectEqual(@as(u32, 0), bus.getReg(faci.Reg.fentryr));
+    try std.testing.expect(bus.findWrite(faci_cmd_addr, faci.Cmd.forced_stop) != null);
+    try std.testing.expect(bus.findWrite(faci_cmd_addr, faci.Cmd.status_clear) != null);
+    try std.testing.expectEqual(@as(u32, 0), bus.getReg(faci_reg_base + faci.RegOff.fentryr));
 }

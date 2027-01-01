@@ -99,9 +99,7 @@ fn flashAndRun(
     err_out: *std.Io.Writer,
 ) ?ExitCode {
     cmds.clearLowPowerIfRa8(sess, info) catch |e| return cmds.failSession(err_out, "rtt lpscr", e);
-    for (segments) |seg| {
-        sess.programSegment(info.id, seg.addr, seg.data) catch |e| return cmds.failSession(err_out, "rtt flash", e);
-    }
+    if (cmds.programSegments(alloc, sess, info, segments, "rtt flash", err_out)) |code| return code;
     const mismatch = cmds.verifySegments(alloc, sess, segments) catch |e| return cmds.failSession(err_out, "rtt verify", e);
     if (mismatch != null) return .verify_failed;
     sess.reset(false) catch |e| return cmds.failSession(err_out, "rtt reset", e);

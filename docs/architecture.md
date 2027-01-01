@@ -44,8 +44,9 @@ Freestanding `thumb-freestanding-eabi` position-independent SRAM loaders are com
 2. **RA8D2 / RA8P1 Extra-MRAM (`OFS_CFG` / OTP / ARC) -- MACI Sequencer:**
    - Regs `0x4013_E000`, port `0x4012_0000`. **Blocked by default by the safety fence.**
 3. **RA8E1 & RA4T1 Code/Data Flash -- FACI Sequencer:**
-   - Cmd port `0x407E_0000`, regs `0x407F_E000` (`FASTAT`, `FSADDR`, `FEADDR`, `FMEPROT`, `FSTATR`, `FENTRYR`, `FPCKAR`). Opcodes `0x20`/`0xD0` Block Erase, `0xE8`/`0xD0` Program (128 B Code / 4 B Data), `0x71`/`0xD0` Blank Check, `0x50` Status Clear, `0xB3` Forced Stop.
-   - `RA8E1` loader work area MUST reside in SRAM1 (`0x2206_0000`); `RA4T1` loader resides in SRAM0 (`0x2000_0000`).
+   - `RA8E1`: cmd port `0x4010_0000`, regs `0x4011_E000`, `SYSC.FWEPROR` `0x4001_EA54`; loader work area MUST reside in SRAM1 (`0x2206_0000`).
+   - `RA4T1`: cmd port `0x407E_0000`, regs `0x407F_E000`, `SYSC.FWEPROR` `0x4001_E416`; loader work area resides in SRAM0 (`0x2000_0000`).
+   - Shared FACI opcodes: `0x20`/`0xD0` Block Erase, `0xE8`/`0xD0` Program (128 B Code / 4 B Data), `0x50` Status Clear, `0xB3` Forced Stop, `FASTAT.CMDLK` (`0x10`).
 4. **RA8 Pre-Flash Sleep/Standby Unlock:**
    - Before SWD flashing on RA8: unlock `PRCR` (`0x4001_E3FA = 0xA502`/`0xA503`), clear `LPSCR` (`0x4001_EA90 = 0x00`), relock `PRCR` (`0xA500`), with bounded POR retry for Deep Software Standby recovery.
 

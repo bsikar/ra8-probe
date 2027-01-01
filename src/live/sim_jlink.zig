@@ -127,13 +127,13 @@ pub const SimJlinkResponder = struct {
             wdata = jswd.extractBits(tx, 13, 32) catch 0;
         }
         const val = self.sim.transfer(.{ .port = port, .dir = dir, .addr = addr, .wdata = wdata }) catch {
-            jswd.writeBitsForTest(rx, 9, 0b100, 3); // FAULT
+            jswd.writeBitsForTest(rx, 8, 0b100, 3); // FAULT
             return;
         };
-        jswd.writeBitsForTest(rx, 9, 0b001, 3); // OK
+        jswd.writeBitsForTest(rx, 8, 0b001, 3); // OK
         if (dir == .read) {
-            jswd.writeBitsForTest(rx, 12, val, 32);
-            jswd.writeBitsForTest(rx, 44, swd.types.wordParity(val), 1);
+            jswd.writeBitsForTest(rx, 11, val, 32);
+            jswd.writeBitsForTest(rx, 43, swd.types.wordParity(val), 1);
         }
     }
 
