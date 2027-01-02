@@ -55,6 +55,8 @@ pub const MockSwdBus = struct {
     inject_wait_count: u32 = 0,
     inject_fault_once: bool = false,
     inject_connect_fails: u32 = 0,
+    post_reset_waits: u32 = 0,
+    post_reset_faults: u32 = 0,
     auto_halt_on_debugen: bool = true,
     aps: [8]ApState = @splat(.{}),
     mem: [256]MemEntry = undefined,
@@ -305,6 +307,14 @@ pub const MockSwdBus = struct {
             const demcr = self.getApWord(ap_idx, 0xE000_EDFC);
             if ((demcr & 1) != 0) {
                 self.putApWord(ap_idx, 0xE000_EDF0, self.getApWord(ap_idx, 0xE000_EDF0) | (1 << 17) | (1 << 16));
+            }
+            if (self.post_reset_waits > 0) {
+                self.inject_wait_count = self.post_reset_waits;
+                self.post_reset_waits = 0;
+            }
+            if (self.post_reset_faults > 0) {
+                self.inject_fault_once = true;
+                self.post_reset_faults -= 1;
             }
         }
         self.advanceTar(ap);

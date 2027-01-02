@@ -101,8 +101,10 @@ pub const DualCoreSession = struct {
         try c.step(mask_ints);
     }
 
-    /// Safely halt CPU1 first (preventing concurrent Code-MRAM bus fetches) and
-    /// then halt CPU0 before uploading and executing an SRAM flash/MRAM loader.
+    /// Safely halt CPU1 first (preventing concurrent Code-MRAM bus fetches),
+    /// reset-halt CPU0 into clean architectural state (clocks, NVIC, SysTick,
+    /// MPU, caches, `MSPLIM`, `CONTROL`), and clear any stray `DEMCR` vector
+    /// catch bits before uploading and executing an SRAM flash/MRAM loader.
     pub fn prepareForMramFlash(self: *DualCoreSession) SwdError!FlashHoldState {
         var hold = FlashHoldState{ .cpu1_present = false, .cpu1_was_halted = true };
         if (self.cpu1) |*c1| {
@@ -110,7 +112,8 @@ pub const DualCoreSession = struct {
             hold.cpu1_was_halted = try c1.isHalted();
             if (!hold.cpu1_was_halted) try c1.halt();
         }
-        try self.cpu0.halt();
+        try self.cpu0.resetHalt();
+        try self.cpu0.clearVectorCatch();
         return hold;
     }
 
@@ -181,4 +184,22 @@ test "DualCoreSession orders CM85 as CPU0 and CM33 as CPU1 and holds CPU1 for MR
     try sess.releaseAfterMramFlash(hold, false);
     try std.testing.expect(!(try sess.cpu0.isHalted()));
     try std.testing.expect(!(try sess.cpu1.?.isHalted()));
+}
+
+test "prepareForMramFlash reset-halts CPU0 and clears stray DEMCR vector catch bits" {
+    var bus = mock_bus.MockSwdBus{};
+    bus.setAp(0, 0x8477_0001, 0);
+    bus.putApWord(0, cortex_m.reg_cpuid, 0x411F_D231); // CM85
+    bus.putApWord(0, cortex_m.reg_demcr, cortex_m.demcr_trcena | cortex_m.demcr_vc_mask);
+
+    var dp = DebugPort.init(bus.wire());
+    _ = try dp.connect(1_000_000, false);
+    var sess = DualCoreSession.initSingle(Core.init(MemAp.init(&dp, .{ .v1 = 0 })));
+
+    const hold = try sess.prepareForMramFlash();
+    try std.testing.expect(!hold.cpu1_present);
+    try std.testing.expect(try sess.cpu0.isHalted());
+    try std.testing.expect(bus.wroteAddr(cortex_m.reg_aircr));
+    try std.testing.expectEqual(@as(u32, 0), bus.getApWord(0, cortex_m.reg_demcr) & cortex_m.demcr_vc_mask);
+    try std.testing.expectEqual(cortex_m.demcr_trcena, bus.getApWord(0, cortex_m.reg_demcr) & cortex_m.demcr_trcena);
 }
