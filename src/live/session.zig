@@ -103,6 +103,7 @@ pub const LiveSwdEngine = struct {
     pub fn readMem(self: *LiveSwdEngine, addr: u32, buf: []u8) SessionError!void {
         if (!self.connected) return error.Disconnected;
         self.rebindPointers();
+        self.dual.cpu0.cleanDcacheRange(addr, buf.len) catch |e| return mapSwdError(e);
         if (buf.len == 4 and (addr & 3) == 0) {
             const w = self.dual.cpu0.mem.read32(addr) catch |e| return mapSwdError(e);
             std.mem.writeInt(u32, buf[0..4], w, .little);
@@ -111,25 +112,24 @@ pub const LiveSwdEngine = struct {
         self.dual.cpu0.mem.readBytes(addr, buf) catch |e| return mapSwdError(e);
     }
 
-    /// Write target memory, preserving exact 8/16/32-bit bus width for aligned MMIO writes.
+    /// Write target memory, preserving exact 8/16/32-bit bus width for aligned MMIO writes
+    /// and maintaining L1 D-Cache coherency for SRAM writes when `SCB.CCR.DC == 1`.
     pub fn writeMem(self: *LiveSwdEngine, addr: u32, data: []const u8) SessionError!void {
         if (!self.connected) return error.Disconnected;
         self.rebindPointers();
+        self.dual.cpu0.cleanDcacheRange(addr, data.len) catch |e| return mapSwdError(e);
         if (data.len == 1) {
             self.dual.cpu0.mem.write8(addr, data[0]) catch |e| return mapSwdError(e);
-            return;
-        }
-        if (data.len == 2 and (addr & 1) == 0) {
+        } else if (data.len == 2 and (addr & 1) == 0) {
             const v = std.mem.readInt(u16, data[0..2], .little);
             self.dual.cpu0.mem.write16(addr, v) catch |e| return mapSwdError(e);
-            return;
-        }
-        if (data.len == 4 and (addr & 3) == 0) {
+        } else if (data.len == 4 and (addr & 3) == 0) {
             const v = std.mem.readInt(u32, data[0..4], .little);
             self.dual.cpu0.mem.write32(addr, v) catch |e| return mapSwdError(e);
-            return;
+        } else {
+            self.dual.cpu0.mem.writeBytes(addr, data) catch |e| return mapSwdError(e);
         }
-        self.dual.cpu0.mem.writeBytes(addr, data) catch |e| return mapSwdError(e);
+        self.dual.cpu0.cleanInvalidateDcacheRange(addr, data.len) catch |e| return mapSwdError(e);
     }
 
     pub fn programSegment(self: *LiveSwdEngine, dev: target.DeviceId, addr: u32, data: []const u8) SessionError!void {
@@ -309,4 +309,40 @@ test "LiveSwdEngine attaches, scans dual cores, reads non-halting health, and pr
     try eng.writeMem(0x4001_E3FA, &.{ 0x02, 0xA5 });
     try std.testing.expectEqual(@as(u32, 0x4001_E3FA), bus.writes[0].addr);
     try std.testing.expectEqual(@as(u32, 0xA502_0000), bus.writes[0].val);
+}
+
+test "LiveSwdEngine maintains L1 D-Cache coherency on SRAM readMem and writeMem when CCR.DC is set" {
+    var bus = swd.mock_bus.MockSwdBus{};
+    bus.setAp(0, 0x8477_0001, 0);
+    bus.putApWord(0, swd.cortex_m.reg_cpuid, 0x411F_D231);
+    bus.putApWord(0, swd.cortex_m.reg_ccr, swd.cortex_m.ccr_dc_bit);
+    bus.putApWord(0, swd.cortex_m.reg_ctr, 3 << 16); // 32B cache line
+    bus.putWord(0x2200_0490, 0x0000_002A);
+    bus.putWord(0x0200_0000, 0xDEAD_BEEF);
+
+    var eng = try LiveSwdEngine.attach(bus.wire(), .{ .speed_khz = 1000 });
+    defer eng.detach();
+
+    // MRAM read must NOT issue any DCCMVAC write.
+    var mram_buf: [4]u8 = undefined;
+    try eng.readMem(0x0200_0000, &mram_buf);
+    try std.testing.expectEqual(@as(usize, 0), bus.writes_len);
+
+    // SRAM read must clean cache line (DCCMVAC) before reading SRAM.
+    var sram_buf: [4]u8 = undefined;
+    try eng.readMem(0x2200_0490, &sram_buf);
+    try std.testing.expectEqual(@as(u32, 0x0000_002A), std.mem.readInt(u32, &sram_buf, .little));
+    try std.testing.expectEqual(@as(usize, 1), bus.writes_len);
+    try std.testing.expectEqual(swd.cortex_m.reg_dccmvac, bus.writes[0].addr);
+    try std.testing.expectEqual(@as(u32, 0x2200_0480), bus.writes[0].val);
+
+    // SRAM write must clean before writing and clean+invalidate (DCCIMVAC) after writing.
+    try eng.writeMem(0x2200_0490, &.{ 0x78, 0x56, 0x34, 0x12 });
+    try std.testing.expectEqual(@as(usize, 4), bus.writes_len);
+    try std.testing.expectEqual(swd.cortex_m.reg_dccmvac, bus.writes[1].addr);
+    try std.testing.expectEqual(@as(u32, 0x2200_0480), bus.writes[1].val);
+    try std.testing.expectEqual(@as(u32, 0x2200_0490), bus.writes[2].addr);
+    try std.testing.expectEqual(@as(u32, 0x1234_5678), bus.writes[2].val);
+    try std.testing.expectEqual(swd.cortex_m.reg_dccimvac, bus.writes[3].addr);
+    try std.testing.expectEqual(@as(u32, 0x2200_0480), bus.writes[3].val);
 }

@@ -18,12 +18,20 @@ pub const SwdError = types.SwdError;
 
 pub const reg_cpuid: u32 = tm.bus.core_scb_base + 0x00;
 pub const reg_aircr: u32 = tm.bus.core_scb_base + 0x0C;
+pub const reg_ccr: u32 = tm.bus.core_scb_base + 0x14;
+pub const reg_ctr: u32 = tm.bus.core_scb_base + 0x7C;
 pub const reg_dhcsr: u32 = tm.bus.core_dcb_base + 0x00;
 pub const reg_dcrsr: u32 = tm.bus.core_dcb_base + 0x04;
 pub const reg_dcrdr: u32 = tm.bus.core_dcb_base + 0x08;
 pub const reg_demcr: u32 = tm.bus.core_dcb_base + 0x0C;
 pub const reg_dscsr: u32 = tm.bus.core_dcb_base + 0x18;
+pub const reg_dccmvac: u32 = tm.bus.core_scs_base + 0xF68;
+pub const reg_dccimvac: u32 = tm.bus.core_scs_base + 0xF70;
 pub const reg_dauthstatus: u32 = tm.bus.core_scs_base + 0xFB8;
+
+pub const ccr_dc_bit: u32 = 1 << 16;
+pub const sram_region_base: u32 = 0x2000_0000;
+pub const sram_region_end: u32 = 0x4000_0000;
 
 pub const dhcsr_dbgkey: u32 = 0xA05F_0000;
 pub const dhcsr_c_debugen: u32 = 1 << 0;
@@ -249,6 +257,44 @@ pub const Core = struct {
         };
     }
 
+    /// True when `[addr, addr + len)` lies strictly inside the Arm Cortex-M SRAM
+    /// window (`0x2000_0000..0x3FFF_FFFF`), excluding Code/MRAM, peripherals, and SCS.
+    pub fn isCacheableSramRange(addr: u32, len: usize) bool {
+        if (len == 0) return false;
+        const end_excl: u64 = @as(u64, addr) + @as(u64, len);
+        return addr >= sram_region_base and end_excl <= sram_region_end;
+    }
+
+    /// Clean L1 D-Cache lines covering `[addr, addr + len)` to Point of Coherency
+    /// (`SCB.DCCMVAC`) when the range is in SRAM and `SCB.CCR.DC == 1`.
+    /// Non-halting: safe while the core is running or halted.
+    pub fn cleanDcacheRange(self: *Core, addr: u32, len: usize) SwdError!void {
+        try self.dcacheMaintainRange(self.scs_base + 0xF68, addr, len);
+    }
+
+    /// Clean and invalidate L1 D-Cache lines covering `[addr, addr + len)`
+    /// (`SCB.DCCIMVAC`) when the range is in SRAM and `SCB.CCR.DC == 1`.
+    /// Non-halting: safe while the core is running or halted.
+    pub fn cleanInvalidateDcacheRange(self: *Core, addr: u32, len: usize) SwdError!void {
+        try self.dcacheMaintainRange(self.scs_base + 0xF70, addr, len);
+    }
+
+    fn dcacheMaintainRange(self: *Core, maint_reg: u32, addr: u32, len: usize) SwdError!void {
+        if (!isCacheableSramRange(addr, len)) return;
+        const ccr = try self.mem.read32(self.scs_base + 0xD14);
+        if ((ccr & ccr_dc_bit) == 0) return;
+
+        const ctr = try self.mem.read32(self.scs_base + 0xD7C);
+        const dminline: u5 = @truncate((ctr >> 16) & 0x0F);
+        const line_size: u32 = if (dminline == 0) 32 else (@as(u32, 4) << dminline);
+
+        var cur: u32 = addr & ~(line_size - 1);
+        const end_excl: u64 = @as(u64, addr) + @as(u64, len);
+        while (@as(u64, cur) < end_excl) : (cur +%= line_size) {
+            try self.mem.write32(maint_reg, cur);
+        }
+    }
+
     fn isTransientResetError(err: SwdError) bool {
         return switch (err) {
             error.AckWait,
@@ -375,4 +421,49 @@ test "Core resetHalt recovers from transient SWD WAIT/FAULT during SYSRESETREQ a
     try core.clearVectorCatch();
     try std.testing.expectEqual(@as(u32, 0), bus.getApWord(0, reg_demcr) & demcr_vc_mask);
     try std.testing.expectEqual(demcr_trcena, bus.getApWord(0, reg_demcr) & demcr_trcena);
+}
+
+test "Core D-Cache maintenance cleans/invalidates SRAM lines only when CCR.DC is enabled" {
+    var bus = mock_bus.MockSwdBus{};
+    bus.setAp(0, 0x8477_0001, 0xE00F_F003);
+    var dp = dp_mod.DebugPort.init(bus.wire());
+    _ = try dp.connect(1_000_000, false);
+    var core = Core.init(MemAp.init(&dp, .{ .v1 = 0 }));
+
+    // CCR.DC == 0 -> zero maintenance writes even for SRAM.
+    try core.cleanDcacheRange(0x2200_0490, 4);
+    try core.cleanInvalidateDcacheRange(0x2200_0490, 4);
+    try std.testing.expectEqual(@as(usize, 0), bus.writes_len);
+
+    // Enable D-Cache (CCR.DC = 1) with CTR.DminLine = 3 (32-byte line).
+    bus.putApWord(0, reg_ccr, ccr_dc_bit);
+    bus.putApWord(0, reg_ctr, 3 << 16);
+
+    // Non-SRAM addresses (Code MRAM, peripherals, SCS) are never touched.
+    try core.cleanDcacheRange(0x0200_0000, 64);
+    try core.cleanDcacheRange(0x4001_E3FA, 4);
+    try core.cleanDcacheRange(0xE000_ED00, 4);
+    try core.cleanInvalidateDcacheRange(0x0200_0000, 64);
+    try std.testing.expectEqual(@as(usize, 0), bus.writes_len);
+
+    // Single-line SRAM read clean writes DCCMVAC with 32-byte aligned line base.
+    try core.cleanDcacheRange(0x2200_0490, 4);
+    try std.testing.expectEqual(@as(usize, 1), bus.writes_len);
+    try std.testing.expectEqual(reg_dccmvac, bus.writes[0].addr);
+    try std.testing.expectEqual(@as(u32, 0x2200_0480), bus.writes[0].val);
+
+    // Cross-line SRAM clean+invalidate writes DCCIMVAC for both covered lines.
+    try core.cleanInvalidateDcacheRange(0x2200_049E, 4);
+    try std.testing.expectEqual(@as(usize, 3), bus.writes_len);
+    try std.testing.expectEqual(reg_dccimvac, bus.writes[1].addr);
+    try std.testing.expectEqual(@as(u32, 0x2200_0480), bus.writes[1].val);
+    try std.testing.expectEqual(reg_dccimvac, bus.writes[2].addr);
+    try std.testing.expectEqual(@as(u32, 0x2200_04A0), bus.writes[2].val);
+
+    // CTR == 0 falls back safely to 32-byte line size.
+    bus.putApWord(0, reg_ctr, 0);
+    try core.cleanDcacheRange(0x3200_0014, 4);
+    try std.testing.expectEqual(@as(usize, 4), bus.writes_len);
+    try std.testing.expectEqual(reg_dccmvac, bus.writes[3].addr);
+    try std.testing.expectEqual(@as(u32, 0x3200_0000), bus.writes[3].val);
 }

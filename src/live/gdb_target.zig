@@ -173,6 +173,7 @@ pub const LiveDebugTarget = struct {
 
     fn readMemImpl(ptr: *anyopaque, addr: u32, buf: []u8) TargetError!void {
         const self: *LiveDebugTarget = @ptrCast(@alignCast(ptr));
+        self.dual.cpu0.cleanDcacheRange(addr, buf.len) catch return error.MemoryFault;
         self.dual.cpu0.mem.readBytes(addr, buf) catch return error.MemoryFault;
     }
 
@@ -180,7 +181,9 @@ pub const LiveDebugTarget = struct {
         const self: *LiveDebugTarget = @ptrCast(@alignCast(ptr));
         const decision = safety.checkWrite(self.device, addr, data, self.policy) catch return error.InvalidAddress;
         if (decision != .allow) return error.InvalidAddress;
+        self.dual.cpu0.cleanDcacheRange(addr, data.len) catch return error.MemoryFault;
         self.dual.cpu0.mem.writeBytes(addr, data) catch return error.MemoryFault;
+        self.dual.cpu0.cleanInvalidateDcacheRange(addr, data.len) catch return error.MemoryFault;
     }
 
     fn setBreakpointImpl(ptr: *anyopaque, kind: BreakpointKind, addr: u32, len: u32) TargetError!void {
