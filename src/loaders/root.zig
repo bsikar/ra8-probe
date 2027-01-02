@@ -15,6 +15,7 @@ pub const flm_abi = @import("flm_abi.zig");
 pub const mmio = @import("mmio.zig");
 pub const faci_core = @import("faci_core.zig");
 pub const ra8_mram = @import("ra8_mram.zig");
+pub const ra8_ospi_b = @import("ra8_ospi_b.zig");
 pub const ra8e1_faci = @import("ra8e1_faci.zig");
 pub const ra4t1_faci = @import("ra4t1_faci.zig");
 pub const runner = @import("runner.zig");
@@ -62,6 +63,40 @@ pub const ra4t1_faci_profile = runner.LoaderProfile{
         .{ .base = ra4t1_faci.data_flash_base, .size = ra4t1_faci.data_flash_size },
     },
 };
+
+pub const ra8_ospi_b_profile = runner.LoaderProfile{
+    .name = "ra8_ospi_b",
+    .work_area_base = ra8_ospi_b.work_area_base,
+    .sram_size = target_model.device.capacity.user_sram_bytes,
+    .stack_size = 2048,
+    .buffer_size = 4096,
+    .page_size = ra8_ospi_b.page_size,
+    .allowed_windows = &.{
+        .{ .base = ra8_ospi_b.ospi_cs0_base, .size = ra8_ospi_b.ospi_cs_window_size },
+        .{ .base = ra8_ospi_b.ospi_cs1_base, .size = ra8_ospi_b.ospi_cs_window_size },
+    },
+};
+
+/// Return the embedded OSPI-B external NOR loader for RA8D2/RA8P1.
+pub fn ospiForDevice(device: target_model.device.DeviceId) ?LoaderImage {
+    return switch (device) {
+        .ra8d2, .ra8p1 => .{
+            .profile = ra8_ospi_b_profile,
+            .bin = blobs.ra8_ospi_b_bin,
+            .flm = blobs.ra8_ospi_b_flm,
+        },
+        .ra8e1, .ra4t1 => null,
+    };
+}
+
+/// Select the embedded loader covering `addr` on `device` (dispatching OSPI-B
+/// XIP windows `0x8000_0000..0x9FFF_FFFF` to `ra8_ospi_b` on RA8D2/RA8P1).
+pub fn forDeviceAndAddr(device: target_model.device.DeviceId, addr: u32) LoaderImage {
+    if (ra8_ospi_b.isValidOspiRange(addr, 1)) {
+        if (ospiForDevice(device)) |ospi| return ospi;
+    }
+    return forDevice(device);
+}
 
 /// Return the embedded SRAM loader binary, CMSIS `.flm` ELF, and memory profile
 /// for a supported Renesas RA MCU.
@@ -119,6 +154,11 @@ test "all 3 compiled Thumb-2 SRAM loaders and CMSIS .flm ELFs are valid and fit 
     try expectValidEmbeddedLoader(forDevice(.ra8p1), 8192);
     try expectValidEmbeddedLoader(forDevice(.ra8e1), 8192);
     try expectValidEmbeddedLoader(forDevice(.ra4t1), 8192);
+    try expectValidEmbeddedLoader(ospiForDevice(.ra8d2).?, 8192);
+    try expectValidEmbeddedLoader(ospiForDevice(.ra8p1).?, 8192);
+    try std.testing.expect(ospiForDevice(.ra4t1) == null);
+    try std.testing.expectEqualStrings("ra8_ospi_b", forDeviceAndAddr(.ra8d2, 0x9000_0000).profile.name);
+    try std.testing.expectEqualStrings("ra8_mram", forDeviceAndAddr(.ra8d2, 0x0200_0000).profile.name);
 
     // Verify RA8E1 uses SRAM1 (0x2206_0000), never SRAM0 (0x2200_0000).
     try std.testing.expectEqual(@as(u32, 0x2206_0000), forDevice(.ra8e1).profile.work_area_base);

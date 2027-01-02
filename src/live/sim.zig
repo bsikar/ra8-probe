@@ -22,6 +22,19 @@ pub const SimCore = struct {
     demcr: u32 = 0,
     dcrsr: u32 = 0,
     dcrdr: u32 = 0,
+    ccr: u32 = 0,
+    shcsr: u32 = 0,
+    cfsr: u32 = 0,
+    hfsr: u32 = 0,
+    dfsr: u32 = 0,
+    mmfar: u32 = 0,
+    bfar: u32 = 0,
+    afsr: u32 = 0,
+    cpacr: u32 = 0,
+    tpiu_acpr: u32 = 0,
+    tpiu_sppr: u32 = 0,
+    itm_tcr: u32 = 0,
+    itm_ter0: u32 = 0,
     fpb_ctrl: u32 = (1 << 28) | (6 << 4),
     fpb_comp: [8]u32 = @splat(0),
     dwt_ctrl: u32 = 4 << 28,
@@ -45,6 +58,7 @@ pub const FullStackSim = struct {
     cores: [2]SimCore = .{ .{}, .{} },
     sram: [16 * 1024]u8 = @splat(0),
     nv: [16 * 1024]u8 = @splat(0xFF),
+    ospi: [8 * 1024]u8 = @splat(0xFF),
     pnr: [16]u8 = @splat(' '),
     lpscr: u8 = 0x05,
     prcr_unlocked: bool = false,
@@ -52,6 +66,13 @@ pub const FullStackSim = struct {
     loader_calls: u32 = 0,
     loader_erases: u32 = 0,
     loader_programs: u32 = 0,
+    reset_asserted: bool = false,
+    reset_pulses: u32 = 0,
+    swo_active: bool = false,
+    swo_baud: u32 = 0,
+    swo_buf: [512]u8 = @splat(0),
+    swo_head: usize = 0,
+    swo_tail: usize = 0,
 
     pub fn init(device: target.DeviceId) FullStackSim {
         const info = target.forDevice(device);
@@ -76,6 +97,9 @@ pub const FullStackSim = struct {
                 .transfer = wireTransfer,
                 .setReset = wireSetReset,
                 .readVtrefMv = wireVtref,
+                .startSwo = wireStartSwo,
+                .stopSwo = wireStopSwo,
+                .readSwo = wireReadSwo,
             },
         };
     }
@@ -88,6 +112,16 @@ pub const FullStackSim = struct {
         @memcpy(self.sram[offset .. offset + data.len], data);
     }
 
+    pub fn readOspi(self: *const FullStackSim, offset: usize, len: usize) []const u8 {
+        return self.ospi[offset .. offset + len];
+    }
+
+    pub fn feedSwo(self: *FullStackSim, bytes: []const u8) void {
+        const take = @min(bytes.len, self.swo_buf.len - self.swo_tail);
+        @memcpy(self.swo_buf[self.swo_tail .. self.swo_tail + take], bytes[0..take]);
+        self.swo_tail += take;
+    }
+
     fn wireConnect(ptr: *anyopaque, _: u32) swd.types.SwdError!void {
         @as(*FullStackSim, @ptrCast(@alignCast(ptr))).connected = true;
     }
@@ -98,9 +132,39 @@ pub const FullStackSim = struct {
         return hz;
     }
     fn wireSwj(_: *anyopaque, _: u16, _: []const u8) swd.types.SwdError!void {}
-    fn wireSetReset(_: *anyopaque, _: bool) swd.types.SwdError!void {}
+    fn wireSetReset(ptr: *anyopaque, asserted: bool) swd.types.SwdError!void {
+        const self: *FullStackSim = @ptrCast(@alignCast(ptr));
+        if (asserted and !self.reset_asserted) self.reset_pulses += 1;
+        if (!asserted and self.reset_asserted) {
+            if ((self.cores[0].demcr & 1) != 0) {
+                self.cores[0].dhcsr |= (1 << 17) | (1 << 16);
+            } else {
+                self.cores[0].dhcsr &= ~@as(u32, 1 << 17);
+            }
+        }
+        self.reset_asserted = asserted;
+    }
     fn wireVtref(ptr: *anyopaque) swd.types.SwdError!?u16 {
         return @as(*FullStackSim, @ptrCast(@alignCast(ptr))).vtref_mv;
+    }
+    fn wireStartSwo(ptr: *anyopaque, baud_hz: u32) swd.types.SwdError!u32 {
+        const self: *FullStackSim = @ptrCast(@alignCast(ptr));
+        self.swo_active = true;
+        self.swo_baud = baud_hz;
+        return baud_hz;
+    }
+    fn wireStopSwo(ptr: *anyopaque) void {
+        @as(*FullStackSim, @ptrCast(@alignCast(ptr))).swo_active = false;
+    }
+    fn wireReadSwo(ptr: *anyopaque, out: []u8, _: u32) swd.types.SwdError!usize {
+        const self: *FullStackSim = @ptrCast(@alignCast(ptr));
+        if (!self.swo_active) return error.Disconnected;
+        const avail = self.swo_tail - self.swo_head;
+        if (avail == 0) return 0;
+        const take = @min(avail, out.len);
+        @memcpy(out[0..take], self.swo_buf[self.swo_head .. self.swo_head + take]);
+        self.swo_head += take;
+        return take;
     }
 
     pub fn transfer(self: *FullStackSim, req: swd.types.TransferRequest) swd.types.SwdError!u32 {
@@ -207,6 +271,19 @@ pub const FullStackSim = struct {
                 swd.cortex_m.reg_dcrsr => core.dcrsr,
                 swd.cortex_m.reg_dcrdr => core.dcrdr,
                 swd.cortex_m.reg_demcr => core.demcr,
+                swd.cortex_m.reg_ccr => core.ccr,
+                0xE000_ED24 => core.shcsr,
+                0xE000_ED28 => core.cfsr,
+                0xE000_ED2C => core.hfsr,
+                0xE000_ED30 => core.dfsr,
+                0xE000_ED34 => core.mmfar,
+                0xE000_ED38 => core.bfar,
+                0xE000_ED3C => core.afsr,
+                0xE000_ED88 => core.cpacr,
+                0xE004_0010 => core.tpiu_acpr,
+                0xE004_00F0 => core.tpiu_sppr,
+                0xE000_0E00 => core.itm_ter0,
+                0xE000_0E80 => core.itm_tcr,
                 0xE000_2000 => core.fpb_ctrl,
                 0xE000_1000 => core.dwt_ctrl,
                 else => 0,
@@ -246,6 +323,10 @@ pub const FullStackSim = struct {
                     core.dhcsr |= (1 << 17) | (1 << 16);
                 }
             },
+            0xE004_0010 => core.tpiu_acpr = raw,
+            0xE004_00F0 => core.tpiu_sppr = raw,
+            0xE000_0E00 => core.itm_ter0 = raw,
+            0xE000_0E80 => core.itm_tcr = raw,
             else => {
                 if (word_addr >= 0xE000_2008 and word_addr < 0xE000_2028) {
                     core.fpb_comp[(word_addr - 0xE000_2008) / 4] = raw;
@@ -270,10 +351,14 @@ pub const FullStackSim = struct {
         if (off == flm.TableOffset.erase_sector) {
             self.loader_erases += 1;
             const sec = @import("loader_bridge.zig").sectorSizeFor(self.device, core.regs[0]);
-            if (self.nvSlice(core.regs[0], sec)) |dst| @memset(dst, 0xFF);
+            if (self.nvSlice(core.regs[0], sec)) |dst| {
+                @memset(dst, 0xFF);
+            } else if (self.ospiSlice(core.regs[0], sec)) |dst| {
+                @memset(dst, 0xFF);
+            }
         } else if (off == flm.TableOffset.program_page) {
             self.loader_programs += 1;
-            const dst = self.nvSlice(core.regs[0], core.regs[1]);
+            const dst = self.nvSlice(core.regs[0], core.regs[1]) orelse self.ospiSlice(core.regs[0], core.regs[1]);
             const src = self.sramSlice(core.regs[2], core.regs[1]);
             if (dst != null and src != null) {
                 @memcpy(dst.?, src.?);
@@ -310,7 +395,16 @@ pub const FullStackSim = struct {
 
     fn memSlice(self: *FullStackSim, addr: u32, len: usize) ?[]u8 {
         if (self.sramSlice(addr, len)) |s| return s;
-        return self.nvSlice(addr, len);
+        if (self.nvSlice(addr, len)) |n| return n;
+        return self.ospiSlice(addr, len);
+    }
+
+    fn ospiSlice(self: *FullStackSim, addr: u32, len: usize) ?[]u8 {
+        const base: u32 = loaders.ra8_ospi_b.ospi_cs1_base;
+        if (addr < base) return null;
+        const off: usize = @intCast(addr - base);
+        if (off + len > self.ospi.len) return null;
+        return self.ospi[off .. off + len];
     }
 
     fn sramSlice(self: *FullStackSim, addr: u32, len: usize) ?[]u8 {

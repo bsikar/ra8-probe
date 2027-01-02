@@ -19,7 +19,11 @@ pub const cmd_hw_jtag3: u8 = 0xCF;
 pub const cmd_hw_reset0: u8 = 0xDC;
 pub const cmd_hw_reset1: u8 = 0xDD;
 pub const cmd_get_caps: u8 = 0xE8;
+pub const cmd_swo: u8 = 0xEB;
 pub const cmd_get_caps_ex: u8 = 0xED;
+pub const swo_sub_start: u8 = 0x01;
+pub const swo_sub_stop: u8 = 0x02;
+pub const swo_sub_read: u8 = 0x03;
 pub const cmd_get_hw_version: u8 = 0xF0;
 
 pub const iface_jtag: u8 = 0x00;
@@ -69,6 +73,9 @@ pub const JlinkUsb = struct {
                 .transfer = wireTransfer,
                 .setReset = wireSetReset,
                 .readVtrefMv = wireReadVtrefMv,
+                .startSwo = wireStartSwo,
+                .stopSwo = wireStopSwo,
+                .readSwo = wireReadSwo,
             },
         };
     }
@@ -158,6 +165,46 @@ pub const JlinkUsb = struct {
     pub fn setResetPin(self: *JlinkUsb, asserted: bool) swd_types.SwdError!void {
         const op: u8 = if (asserted) cmd_hw_reset0 else cmd_hw_reset1;
         _ = self.packet_io.write(&.{op}, self.timeout_ms) catch |e| return wire.mapPacketError(e);
+    }
+
+    pub fn swoStart(self: *JlinkUsb, baud_hz: u32) swd_types.SwdError!u32 {
+        // EMU_CMD_SWO (0xEB) START (0x01): param_len=14, mode=0 (UART), baud u32, buf_size u32.
+        var tx: [16]u8 = @splat(0);
+        tx[0] = cmd_swo;
+        tx[1] = swo_sub_start;
+        tx[2] = 14; // length of following parameters
+        tx[3] = 0x01; // param tag: mode
+        tx[4] = 0x00; // UART/NRZ
+        tx[5] = 0x02; // param tag: baudrate
+        std.mem.writeInt(u32, tx[6..10], baud_hz, .little);
+        tx[10] = 0x03; // param tag: buffer size
+        std.mem.writeInt(u32, tx[11..15], 4096, .little);
+        tx[15] = 0x00; // end of params
+        var status: [4]u8 = undefined;
+        try self.txRxExact(&tx, &status);
+        const code = std.mem.readInt(i32, &status, .little);
+        if (code < 0) return error.Unsupported;
+        return baud_hz;
+    }
+
+    pub fn swoStop(self: *JlinkUsb) swd_types.SwdError!void {
+        var tx: [4]u8 = .{ cmd_swo, swo_sub_stop, 1, 0x00 };
+        var status: [4]u8 = undefined;
+        try self.txRxExact(&tx, &status);
+    }
+
+    pub fn swoRead(self: *JlinkUsb, out: []u8) swd_types.SwdError!usize {
+        if (out.len == 0) return 0;
+        const ask: u32 = @intCast(@min(out.len, 256));
+        var tx: [8]u8 = .{ cmd_swo, swo_sub_read, 5, 0x01, 0, 0, 0, 0 };
+        std.mem.writeInt(u32, tx[4..8], ask, .little);
+        var hdr: [4]u8 = undefined;
+        try self.txRxExact(&tx, &hdr);
+        const avail: usize = std.mem.readInt(u32, &hdr, .little);
+        if (avail == 0) return 0;
+        const take = @min(avail, out.len);
+        try self.readExact(out[0..take]);
+        return take;
     }
 
     pub fn swdTransfer(self: *JlinkUsb, bs: *const jlink_swd.BitStream, rx_out: []u8) swd_types.SwdError![]const u8 {
@@ -297,6 +344,18 @@ pub const JlinkUsb = struct {
         const st = try self.getHwStatus();
         return st.vtref_mv;
     }
+
+    fn wireStartSwo(ptr: *anyopaque, baud_hz: u32) swd_types.SwdError!u32 {
+        return @as(*JlinkUsb, @ptrCast(@alignCast(ptr))).swoStart(baud_hz);
+    }
+
+    fn wireStopSwo(ptr: *anyopaque) void {
+        _ = @as(*JlinkUsb, @ptrCast(@alignCast(ptr))).swoStop() catch {};
+    }
+
+    fn wireReadSwo(ptr: *anyopaque, out: []u8, _: u32) swd_types.SwdError!usize {
+        return @as(*JlinkUsb, @ptrCast(@alignCast(ptr))).swoRead(out);
+    }
 };
 
 pub fn detectOb4MhzModel(version: []const u8) bool {
@@ -361,4 +420,26 @@ test "J-Link OB drains stale IN bytes on initial GET_CAPS timeout and handles mp
     var mock = wire.MockPacketTransport{ .mps = 4, .rx_steps = &steps };
     var jlink = JlinkUsb.init(mock.transport());
     try std.testing.expectEqual(@as(u32, 0x0002_0002), try jlink.getCaps());
+}
+
+test "J-Link OB SWO start, read, and stop encode 0xEB frames accurately" {
+    const steps = [_]wire.MockRxStep{
+        .{ .bytes = &.{ 0x00, 0x00, 0x00, 0x00 } }, // start OK
+        .{ .bytes = &.{ 0x02, 0x00, 0x00, 0x00 } }, // 2 bytes available
+        .{ .bytes = &.{ 0x01, 'Z' } },
+        .{ .bytes = &.{ 0x00, 0x00, 0x00, 0x00 } }, // stop OK
+    };
+    var mock = wire.MockPacketTransport{ .mps = 64, .rx_steps = &steps };
+    var jlink = JlinkUsb.init(mock.transport());
+    const swd = jlink.swdWire();
+
+    try std.testing.expectEqual(@as(u32, 2_000_000), try swd.startSwo(2_000_000));
+    var out: [16]u8 = undefined;
+    const n = try swd.readSwo(&out, 50);
+    try std.testing.expectEqualSlices(u8, &.{ 0x01, 'Z' }, out[0..n]);
+    swd.stopSwo();
+    try std.testing.expectEqual(@as(u8, cmd_swo), mock.txPacket(0)[0]);
+    try std.testing.expectEqual(@as(u8, swo_sub_start), mock.txPacket(0)[1]);
+    try std.testing.expectEqual(@as(u8, swo_sub_read), mock.txPacket(1)[1]);
+    try std.testing.expectEqual(@as(u8, swo_sub_stop), mock.txPacket(2)[1]);
 }

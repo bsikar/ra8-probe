@@ -25,6 +25,8 @@ pub fn parseInfo(argv: []const []const u8) ParseError!args.InfoOpts {
         } else if (std.mem.eql(u8, a, "--min-vtref-mv")) {
             const v = try args.parseU32(try args.nextVal(argv, &i));
             out.min_vtref_mv = std.math.cast(u16, v) orelse return error.InvalidNumber;
+        } else if (std.mem.eql(u8, a, "--core")) {
+            out.core = try args.parseCoreIndex(try args.nextVal(argv, &i));
         } else return error.UnknownFlag;
     }
     return out;
@@ -51,6 +53,8 @@ pub fn parseFlash(argv: []const []const u8) ParseError!args.FlashOpts {
         } else if (std.mem.eql(u8, a, "--halt")) {
             out.halt = true;
             out.run = false;
+        } else if (std.mem.eql(u8, a, "--reset-mode")) {
+            out.reset_mode = try args.parseResetMode(try args.nextVal(argv, &i));
         } else if (isTargetFlag(a)) {
             out.target = try args.nextVal(argv, &i);
         } else if (std.mem.eql(u8, a, "--serial")) {
@@ -134,6 +138,7 @@ const RawMemprobe = struct {
     target: ?[]const u8 = null,
     serial: ?[]const u8 = null,
     speed_khz: u32 = 1000,
+    core: u8 = 0,
     policy: safety.Policy = .{},
     json: bool = true,
     sub: ?[]const u8 = null,
@@ -168,6 +173,8 @@ pub fn parseMemprobe(argv: []const []const u8) ParseError!args.MemprobeOpts {
             r.serial = try args.nextVal(argv, &i);
         } else if (std.mem.eql(u8, a, "--speed")) {
             r.speed_khz = try args.parseU32(try args.nextVal(argv, &i));
+        } else if (std.mem.eql(u8, a, "--core")) {
+            r.core = try args.parseCoreIndex(try args.nextVal(argv, &i));
         } else if (std.mem.eql(u8, a, "--elf")) {
             r.elf = try args.nextVal(argv, &i);
         } else if (std.mem.eql(u8, a, "--symbol")) {
@@ -220,7 +227,7 @@ fn buildMemprobe(r: RawMemprobe) ParseError!args.MemprobeOpts {
             .lease_token = r.lease_token,
         } };
     };
-    return .{ .target = r.target, .serial = r.serial, .speed_khz = r.speed_khz, .policy = r.policy, .json = r.json, .mode = mode };
+    return .{ .target = r.target, .serial = r.serial, .speed_khz = r.speed_khz, .core = r.core, .policy = r.policy, .json = r.json, .mode = mode };
 }
 
 pub fn parseReset(argv: []const []const u8) ParseError!args.ResetOpts {
@@ -240,6 +247,10 @@ pub fn parseReset(argv: []const []const u8) ParseError!args.ResetOpts {
             out.serial = try args.nextVal(argv, &i);
         } else if (std.mem.eql(u8, a, "--speed")) {
             out.speed_khz = try args.parseU32(try args.nextVal(argv, &i));
+        } else if (std.mem.eql(u8, a, "--core")) {
+            out.core = try args.parseCoreIndex(try args.nextVal(argv, &i));
+        } else if (std.mem.eql(u8, a, "--reset-mode")) {
+            out.reset_mode = try args.parseResetMode(try args.nextVal(argv, &i));
         } else return error.UnknownFlag;
     }
     return out;
@@ -270,6 +281,8 @@ pub fn parseWake(argv: []const []const u8) ParseError!args.WakeOpts {
             out.delay_ms = try args.parseU32(try args.nextVal(argv, &i));
         } else if (std.mem.eql(u8, a, "--elf") or std.mem.eql(u8, a, "--image")) {
             out.elf = try args.nextVal(argv, &i);
+        } else if (std.mem.eql(u8, a, "--reset-mode")) {
+            out.reset_mode = try args.parseResetMode(try args.nextVal(argv, &i));
         } else return error.UnknownFlag;
     }
     return out;
@@ -286,6 +299,25 @@ pub fn parseRtt(argv: []const []const u8) ParseError!args.RttOpts {
             out.flash_before = true;
         } else if (std.mem.eql(u8, a, "--short-ok")) {
             out.short_ok = true;
+        } else if (std.mem.eql(u8, a, "--stream") or std.mem.eql(u8, a, "--follow")) {
+            out.stream = true;
+        } else if (std.mem.eql(u8, a, "--core")) {
+            out.core = try args.parseCoreIndex(try args.nextVal(argv, &i));
+        } else if (std.mem.eql(u8, a, "--send")) {
+            out.send_text = try args.nextVal(argv, &i);
+        } else if (std.mem.eql(u8, a, "--down-channel")) {
+            out.down_channel = try args.parseU32(try args.nextVal(argv, &i));
+        } else if (std.mem.eql(u8, a, "--channels")) {
+            const list = try args.nextVal(argv, &i);
+            var it = std.mem.splitScalar(u8, list, ',');
+            out.channel_count = 0;
+            while (it.next()) |tok| {
+                if (out.channel_count >= out.channels.len) return error.InvalidNumber;
+                out.channels[out.channel_count] = try args.parseU32(tok);
+                out.channel_count += 1;
+            }
+            if (out.channel_count == 0) return error.InvalidNumber;
+            out.channel = out.channels[0];
         } else if (isTargetFlag(a)) {
             out.target = try args.nextVal(argv, &i);
         } else if (std.mem.eql(u8, a, "--serial")) {

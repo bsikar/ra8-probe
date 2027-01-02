@@ -39,6 +39,8 @@ pub const TargetInfo = struct {
     nv_kind: NvKind,
     code_nv: Region,
     data_nv: ?Region,
+    ospi_cs0: ?Region = null,
+    ospi_cs1: ?Region = null,
     sram_work_area: Region,
     sram_total_bytes: u32,
     expected_dpidr: u32,
@@ -92,6 +94,21 @@ pub const TargetInfo = struct {
         return false;
     }
 
+    /// True if `[addr, addr + len)` lies within an OSPI-B external XIP window.
+    pub fn isOspiAddress(self: TargetInfo, addr: u32, len: u32) bool {
+        if (len == 0) return false;
+        const end_addr: u64 = @as(u64, addr) + len;
+        if (end_addr > tm.board.address_space_end) return false;
+        const span = Region{ .base = addr, .size = len };
+        if (self.ospi_cs0) |r| {
+            if (withinRegion(span, r)) return true;
+        }
+        if (self.ospi_cs1) |r| {
+            if (withinRegion(span, r)) return true;
+        }
+        return false;
+    }
+
     /// True if `[addr, addr + len)` lies within this target's user SRAM space.
     pub fn isSramAddress(self: TargetInfo, addr: u32, len: u32) bool {
         if (len == 0) return false;
@@ -129,6 +146,8 @@ pub const ra8d2 = TargetInfo{
     .nv_kind = .mram,
     .code_nv = tm.board.ek_ra8d2.mram,
     .data_nv = null,
+    .ospi_cs0 = .{ .base = tm.device.mem.ospi_cs0_base, .size = tm.device.capacity.ospi_cs_window_bytes },
+    .ospi_cs1 = .{ .base = tm.device.mem.ospi_cs1_base, .size = tm.device.capacity.ospi_cs_window_bytes },
     .sram_work_area = tm.board.ek_ra8d2.sram,
     .sram_total_bytes = @intCast(tm.device.sram_banks.totalBytes(DeviceId.ra8d2.sramBanks())),
     .expected_dpidr = swd_types.expected_swdp_dpidr,
@@ -155,6 +174,8 @@ pub const ra8p1 = TargetInfo{
     .nv_kind = .mram,
     .code_nv = tm.board.ra8p1.mram,
     .data_nv = null,
+    .ospi_cs0 = .{ .base = tm.device.mem.ospi_cs0_base, .size = tm.device.capacity.ospi_cs_window_bytes },
+    .ospi_cs1 = .{ .base = tm.device.mem.ospi_cs1_base, .size = tm.device.capacity.ospi_cs_window_bytes },
     .sram_work_area = tm.board.ra8p1.sram,
     .sram_total_bytes = @intCast(tm.device.sram_banks.totalBytes(DeviceId.ra8p1.sramBanks())),
     .expected_dpidr = swd_types.expected_swdp_dpidr,

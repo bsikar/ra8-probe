@@ -26,6 +26,7 @@ pub const PollOptions = struct {
     timeout_ms: u32 = 10_000,
     poll_interval_ms: u32 = 20,
     max_bytes: usize = 256 * 1024,
+    stream_out: ?*std.Io.Writer = null,
 };
 
 pub const PollStatus = enum {
@@ -131,9 +132,15 @@ pub const RttSession = struct {
         while (true) {
             const res = try self.readUp(channel, &chunk);
             if (res.overwritten) overwritten = true;
-            if (res.bytes_read > 0 and collected.items.len < opts.max_bytes) {
-                const keep = @min(res.bytes_read, opts.max_bytes - collected.items.len);
-                try collected.appendSlice(allocator, chunk[0..keep]);
+            if (res.bytes_read > 0) {
+                if (opts.stream_out) |w| {
+                    w.writeAll(chunk[0..res.bytes_read]) catch {};
+                    w.flush() catch {};
+                }
+                if (collected.items.len < opts.max_bytes) {
+                    const keep = @min(res.bytes_read, opts.max_bytes - collected.items.len);
+                    try collected.appendSlice(allocator, chunk[0..keep]);
+                }
             }
 
             if (opts.negative_pattern) |neg| {

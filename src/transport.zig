@@ -69,6 +69,9 @@ pub const SwdWire = struct {
         transferBlock: ?*const fn (*anyopaque, TransferRequest, []u32) SwdError!void = null,
         setReset: *const fn (*anyopaque, bool) SwdError!void,
         readVtrefMv: *const fn (*anyopaque) SwdError!?u16,
+        startSwo: ?*const fn (*anyopaque, u32) SwdError!u32 = null,
+        stopSwo: ?*const fn (*anyopaque) void = null,
+        readSwo: ?*const fn (*anyopaque, []u8, u32) SwdError!usize = null,
     };
 
     pub fn connect(self: SwdWire, hz: u32) SwdError!void {
@@ -91,6 +94,17 @@ pub const SwdWire = struct {
     }
     pub fn readVtrefMv(self: SwdWire) SwdError!?u16 {
         return self.vtable.readVtrefMv(self.ptr);
+    }
+    pub fn startSwo(self: SwdWire, baud_hz: u32) SwdError!u32 {
+        const func = self.vtable.startSwo orelse return error.Unsupported;
+        return func(self.ptr, baud_hz);
+    }
+    pub fn stopSwo(self: SwdWire) void {
+        if (self.vtable.stopSwo) |func| func(self.ptr);
+    }
+    pub fn readSwo(self: SwdWire, buf: []u8, timeout_ms: u32) SwdError!usize {
+        const func = self.vtable.readSwo orelse return error.Unsupported;
+        return func(self.ptr, buf, timeout_ms);
     }
 
     pub fn transferBlock(self: SwdWire, req: TransferRequest, words: []u32) SwdError!void {

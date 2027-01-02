@@ -34,6 +34,12 @@ const specs = [_]LoaderSpec{
         .linker_script = "src/loaders/linker_ra4t1.ld",
         .cpu_model = &std.Target.arm.cpu.cortex_m33,
     },
+    .{
+        .name = "ra8_ospi_b",
+        .root_source = "src/loaders/ra8_ospi_b.zig",
+        .linker_script = "src/loaders/linker_ospi_b.ld",
+        .cpu_model = &std.Target.arm.cpu.cortex_m85,
+    },
 };
 
 pub const LoaderOutputs = struct {
@@ -105,9 +111,11 @@ pub fn addLoaders(b: *std.Build) LoaderOutputs {
         \\pub const ra8_mram_bin: []const u8 = @embedFile("ra8_mram.bin");
         \\pub const ra8e1_faci_bin: []const u8 = @embedFile("ra8e1_faci.bin");
         \\pub const ra4t1_faci_bin: []const u8 = @embedFile("ra4t1_faci.bin");
+        \\pub const ra8_ospi_b_bin: []const u8 = @embedFile("ra8_ospi_b.bin");
         \\pub const ra8_mram_flm: []const u8 = @embedFile("ra8_mram.flm");
         \\pub const ra8e1_faci_flm: []const u8 = @embedFile("ra8e1_faci.flm");
         \\pub const ra4t1_faci_flm: []const u8 = @embedFile("ra4t1_faci.flm");
+        \\pub const ra8_ospi_b_flm: []const u8 = @embedFile("ra8_ospi_b.flm");
         \\
     );
 

@@ -61,6 +61,8 @@ const SimCliAdapter = struct {
             .runLeaseHook = leaseHook,
             .sleepMs = sleepMs,
             .nowMs = nowMs,
+            .faultDump = faultDump,
+            .captureSwo = captureSwo,
         } };
     }
 
@@ -109,9 +111,18 @@ const SimCliAdapter = struct {
         const self: *SimCliAdapter = @ptrCast(@alignCast(ptr));
         return if (self.eng) |*e| e.resumeCore() else error.Disconnected;
     }
-    fn reset(ptr: *anyopaque, halt_after: bool) cli.session.SessionError!void {
+    fn reset(ptr: *anyopaque, halt_after: bool, mode: swd.types.ResetMode) cli.session.SessionError!void {
         const self: *SimCliAdapter = @ptrCast(@alignCast(ptr));
-        return if (self.eng) |*e| e.reset(halt_after) else error.Disconnected;
+        return if (self.eng) |*e| e.reset(halt_after, mode) else error.Disconnected;
+    }
+    fn faultDump(ptr: *anyopaque, sel: swd.fault.CoreSelect, resume_after: bool) cli.session.SessionError!cli.session.FaultDumpResult {
+        const self: *SimCliAdapter = @ptrCast(@alignCast(ptr));
+        return if (self.eng) |*e| e.faultDump(sel, resume_after) else error.Disconnected;
+    }
+    fn captureSwo(ptr: *anyopaque, alloc: std.mem.Allocator, req: cli.session.SwoCaptureRequest, stream_out: ?*std.Io.Writer) cli.session.SessionError!cli.session.SwoCaptureResult {
+        const self: *SimCliAdapter = @ptrCast(@alignCast(ptr));
+        const sess = self.cliSession();
+        return if (self.eng) |*e| e.captureSwo(alloc, req, stream_out, sess.rttClock(), null) else error.Disconnected;
     }
     fn powerCycle(_: *anyopaque) cli.session.SessionError!void {}
     fn bootInfoStub(_: *anyopaque, _: ?[]const u8) cli.session.SessionError!cli.session.BootInfo {
@@ -263,4 +274,114 @@ test "full-stack E2E: IHEX -> J-Link OB 0xCF -> RA8E1 & RA4T1 FACI loaders + mul
     const rep = try bs.inspectDlmAndIdau();
     try std.testing.expectEqual(boot.DlmState.ssd, rep.dlm_state);
     try std.testing.expectError(error.OptionMemoryBlocked, bs.write(0x0100_A100, &.{0x00}));
+}
+
+test "full-stack E2E: RA8P1 health/dual-core --core 1, fault-dump, nsrst/connect-under-reset, RTT stream/send, SWO, OSPI-B" {
+    const alloc = std.testing.allocator;
+    var target_sim = sim.FullStackSim.init(.ra8p1);
+    target_sim.cores[0].regs[15] = 0x0200_2040;
+    target_sim.cores[0].cfsr = (1 << 9) | (1 << 15); // PRECISERR | BFARVALID
+    target_sim.cores[0].bfar = 0x4001_E000;
+    target_sim.cores[0].hfsr = 1 << 30;
+    target_sim.cores[1].regs[15] = 0x0208_0100;
+
+    const ospi_payload = [_]u8{ 0x5A, 0xA5, 0x13, 0x37, 0xDE, 0xAD, 0xC0, 0xDE };
+    const ospi_elf = try image.elf.buildTestElf(alloc, 0x9000_0000, &ospi_payload, null, 0);
+    defer alloc.free(ospi_elf);
+
+    var adapter = SimCliAdapter{
+        .probe = transport.ProbeInfo.init(.jlink_ob_usb, 0x1366, 0x1024, "001086567198", "J-Link OB-RA4M2"),
+        .wire = target_sim.swdWire(),
+        .sim_ref = &target_sim,
+        .file_path = "ospi_assets.elf",
+        .file_bytes = ospi_elf,
+    };
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var err_w: std.Io.Writer.Allocating = .init(alloc);
+    defer err_w.deinit();
+
+    // 1. RA8P1 info on CPU0 and CPU1 (`--core 1`).
+    try std.testing.expectEqual(
+        cli.ExitCode.ok,
+        cli.run(alloc, &.{ "info", "--target", "ra8p1", "--core", "0", "--json" }, adapter.cliSession(), "0.1.4", "linux", &out.writer, &err_w.writer),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"target\":\"ra8p1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"core\":0") != null);
+
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(
+        cli.ExitCode.ok,
+        cli.run(alloc, &.{ "info", "--target", "ra8p1", "--core", "1", "--json" }, adapter.cliSession(), "0.1.4", "linux", &out.writer, &err_w.writer),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"core\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"status\":\"PASS\"") != null);
+
+    // 2. fault-dump --core all --json reads CPU0 & CPU1 regs and decodes fault bits.
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(
+        cli.ExitCode.ok,
+        cli.run(alloc, &.{ "fault-dump", "--target", "ra8p1", "--core", "all", "--json" }, adapter.cliSession(), "0.1.4", "linux", &out.writer, &err_w.writer),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"status\":\"FAULT\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"core_count\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "PRECISERR") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "BFARVALID") != null);
+
+    // 3. --reset-mode nsrst and connect-under-reset drive wire setReset.
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(
+        cli.ExitCode.ok,
+        cli.run(alloc, &.{ "reset", "--halt", "--reset-mode", "nsrst", "--json" }, adapter.cliSession(), "0.1.4", "linux", &out.writer, &err_w.writer),
+    );
+    try std.testing.expect(target_sim.reset_pulses >= 1);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"mode\":\"nsrst\"") != null);
+
+    out.clearRetainingCapacity();
+    const pulses_before = target_sim.reset_pulses;
+    try std.testing.expectEqual(
+        cli.ExitCode.ok,
+        cli.run(alloc, &.{ "reset", "--halt", "--reset-mode", "connect-under-reset", "--json" }, adapter.cliSession(), "0.1.4", "linux", &out.writer, &err_w.writer),
+    );
+    try std.testing.expect(target_sim.reset_pulses > pulses_before);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"mode\":\"connect-under-reset\"") != null);
+
+    // 4. RTT --stream + --send down-channel write over FullStackSim.
+    var rtt_ram = rtt.MockRam{ .base = target.ra8p1.sram_work_area.base, .bytes = &target_sim.sram };
+    try rtt_ram.writeSlice(0x2200_3200, "STREAM_OK\n");
+    try rtt_ram.installBlock(
+        0x2200_3100,
+        .{ .buf_ptr = 0x2200_3200, .size = 128, .wr_off = 10, .rd_off = 0 },
+        .{ .buf_ptr = 0x2200_3300, .size = 64, .wr_off = 0, .rd_off = 0 },
+    );
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(
+        cli.ExitCode.ok,
+        cli.run(alloc, &.{ "rtt", "--target", "ra8p1", "--addr", "0x22003100", "--send", "cmd\n", "--stream", "--until", "STREAM_OK" }, adapter.cliSession(), "0.1.4", "linux", &out.writer, &err_w.writer),
+    );
+    try std.testing.expectEqualStrings("STREAM_OK\n", out.written());
+    try std.testing.expectEqualStrings("cmd\n", target_sim.sram[0x3300..0x3304]);
+
+    // 5. SWO TPIU/ITM setup and stimulus port 0 decode over FullStackSim.
+    var pkt: [5]u8 = undefined;
+    for ("ITM_OK\n") |ch| {
+        target_sim.feedSwo(swd.swo.encodeStimulusPacket(0, &.{ch}, &pkt));
+    }
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(
+        cli.ExitCode.ok,
+        cli.run(alloc, &.{ "swo", "--target", "ra8p1", "--baud", "2000000", "--until", "ITM_OK", "--json" }, adapter.cliSession(), "0.1.4", "linux", &out.writer, &err_w.writer),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"status\":\"MATCHED\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "ITM_OK") != null);
+    try std.testing.expectEqual(@as(u32, 239), target_sim.cores[0].tpiu_acpr);
+
+    // 6. OSPI-B external NOR flash + verify via compiled Thumb-2 ra8_ospi_b.bin.
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(
+        cli.ExitCode.ok,
+        cli.run(alloc, &.{ "flash", "ospi_assets.elf", "--target", "ra8p1", "--json" }, adapter.cliSession(), "0.1.4", "linux", &out.writer, &err_w.writer),
+    );
+    try std.testing.expectEqualSlices(u8, &ospi_payload, target_sim.readOspi(0, ospi_payload.len));
 }

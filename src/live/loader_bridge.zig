@@ -106,6 +106,7 @@ pub fn loaderClockHz(device: target.DeviceId) u32 {
 /// Return the erase sector size covering `addr` for `device`.
 pub fn sectorSizeFor(device: target.DeviceId, addr: u32) u32 {
     const info = target.forDevice(device);
+    if (info.isOspiAddress(addr, 1)) return loaders.ra8_ospi_b.sector_size;
     if (info.nv_kind == .mram) return loaders.ra8_mram.sector_size;
     if (info.data_nv) |df| {
         if (addr >= df.base and addr < df.base + df.size) return 64;
@@ -117,6 +118,7 @@ pub fn sectorSizeFor(device: target.DeviceId, addr: u32) u32 {
 /// Return the write-alignment granularity for `addr` on `device`.
 pub fn writeGranularityFor(device: target.DeviceId, addr: u32) u32 {
     const info = target.forDevice(device);
+    if (info.isOspiAddress(addr, 1)) return loaders.ra8_ospi_b.write_granularity;
     if (info.data_nv) |df| {
         if (addr >= df.base and addr < df.base + df.size) {
             return info.data_nv_write_granularity orelse 4;
@@ -140,8 +142,9 @@ pub fn programSegment(
     if (decision != .allow) return error.SafetyRefused;
 
     const info = target.forDevice(device);
-    const phys_addr = info.canonicalSecureAddr(addr);
-    const img = loaders.forDevice(device);
+    const is_ospi = info.isOspiAddress(addr, @intCast(data.len));
+    const phys_addr = if (is_ospi) addr else info.canonicalSecureAddr(addr);
+    const img = loaders.forDeviceAndAddr(device, phys_addr);
     if (!img.profile.allows(phys_addr, @intCast(data.len))) return error.UnsupportedAddress;
 
     _ = dual.prepareForMramFlash() catch return error.SwdError;
@@ -149,11 +152,12 @@ pub fn programSegment(
     const sess = runner.Session.create(core_wrap.targetCore(), img.profile, img.bin) catch return error.LoaderFailed;
     sess.upload() catch |e| return mapRunnerErr(e);
 
-    if (info.nv_kind == .faci_flash) {
+    if (info.nv_kind == .faci_flash or is_ospi) {
         _ = try eraseCoveredSectors(&sess, device, phys_addr, @intCast(data.len));
     }
 
-    sess.init(info.code_nv.base, loaderClockHz(device), .program) catch |e| return mapRunnerErr(e);
+    const init_base = if (is_ospi) phys_addr else info.code_nv.base;
+    sess.init(init_base, loaderClockHz(device), .program) catch |e| return mapRunnerErr(e);
     defer sess.uninit(.program) catch {};
 
     try programAlignedChunks(&sess, &dual.cpu0, device, phys_addr, data);
@@ -170,17 +174,18 @@ pub fn eraseRegion(
     policy: safety.Policy,
 ) BridgeError!cli_session.EraseReport {
     const info = target.forDevice(device);
+    const is_ospi = if (addr_opt) |a| info.isOspiAddress(a, len_opt orelse 1) else false;
     const region = if (kind == .data_flash)
         (info.data_nv orelse return error.UnsupportedAddress)
     else
         info.code_nv;
-    const start = info.canonicalSecureAddr(addr_opt orelse region.base);
+    const start = if (is_ospi) addr_opt.? else info.canonicalSecureAddr(addr_opt orelse region.base);
     const len = len_opt orelse region.size;
     if (len == 0) return error.UnsupportedAddress;
 
     try checkEraseSafety(device, start, len, policy);
 
-    const img = loaders.forDevice(device);
+    const img = loaders.forDeviceAndAddr(device, start);
     if (!img.profile.allows(start, len)) return error.UnsupportedAddress;
 
     _ = dual.prepareForMramFlash() catch return error.SwdError;
@@ -189,7 +194,7 @@ pub fn eraseRegion(
     sess.upload() catch |e| return mapRunnerErr(e);
 
     const erased = try eraseCoveredSectors(&sess, device, start, len);
-    const label = if (info.nv_kind == .mram) "mram_ff_fill" else switch (kind) {
+    const label = if (is_ospi) "ospi_sector_erase" else if (info.nv_kind == .mram) "mram_ff_fill" else switch (kind) {
         .code_chip => "flash_chip_erase",
         .code_range => "flash_sector_erase",
         .data_flash => "data_flash_erase",
@@ -204,7 +209,8 @@ fn eraseCoveredSectors(
     len: u32,
 ) BridgeError!u32 {
     const info = target.forDevice(device);
-    sess.init(info.code_nv.base, loaderClockHz(device), .erase) catch |e| return mapRunnerErr(e);
+    const init_base = if (info.isOspiAddress(start, 1)) start else info.code_nv.base;
+    sess.init(init_base, loaderClockHz(device), .erase) catch |e| return mapRunnerErr(e);
     defer sess.uninit(.erase) catch {};
 
     const end_excl: u64 = @as(u64, start) + len;

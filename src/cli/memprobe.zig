@@ -40,7 +40,7 @@ fn runRead32(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) ExitCode {
-    _ = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz }) catch |e| {
+    _ = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz, .core = opts.core }) catch |e| {
         return cmds.failSession(err_out, "memprobe read32", e);
     };
     defer sess.disconnect();
@@ -86,7 +86,7 @@ fn runWrite32(
         }
     }
 
-    _ = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz }) catch |e| {
+    _ = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz, .core = opts.core }) catch |e| {
         return cmds.failSession(err_out, "memprobe write32", e);
     };
     defer sess.disconnect();
@@ -147,7 +147,7 @@ fn runPoll(
     else
         null;
 
-    const probe = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz }) catch |e| {
+    const probe = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz, .core = opts.core }) catch |e| {
         return cmds.failSession(err_out, "memprobe", e);
     };
     defer sess.disconnect();
@@ -261,7 +261,7 @@ fn observeCounters(
     fail_sym: ?image.Symbol,
     seconds: u32,
 ) sess_mod.SessionError!Sample {
-    try sess.reset(false);
+    try sess.reset(false, .sysresetreq);
     sess.sleepMs(300);
     try sess.halt();
     const before = try sess.readU32(addr);
