@@ -11,6 +11,7 @@ const boot = @import("../boot/root.zig");
 const cli_session = @import("../cli/session.zig");
 const gdb_target = @import("gdb_target.zig");
 const loader_bridge = @import("loader_bridge.zig");
+const rtt = @import("../rtt/root.zig");
 const safety = @import("../safety.zig");
 const swd = @import("../swd/root.zig");
 const target = @import("../target.zig");
@@ -22,6 +23,7 @@ const SessionError = cli_session.SessionError;
 pub const LiveSwdEngine = struct {
     dp: swd.DebugPort,
     dual: swd.DualCoreSession,
+    selected_core: swd.dual_core.CoreIndex = .cpu0,
     active_ap: swd.types.ApAddress = .{ .v1 = 0 },
     connected: bool = false,
     policy: safety.Policy = .{},
@@ -68,7 +70,24 @@ pub const LiveSwdEngine = struct {
                 eng.active_ap = dual.cpu0.mem.ap;
             } else |_| {}
         }
+        eng.rebindPointers();
+        if (opts.core == 0) {
+            eng.selected_core = .cpu0;
+            eng.active_ap = eng.dual.cpu0.mem.ap;
+        } else if (opts.core == 1) {
+            const c1 = eng.dual.cpu1 orelse return error.Unsupported;
+            eng.selected_core = .cpu1;
+            eng.active_ap = c1.mem.ap;
+        } else {
+            return error.Unsupported;
+        }
         return eng;
+    }
+
+    pub fn activeCore(self: *LiveSwdEngine) SessionError!*swd.Core {
+        if (!self.connected) return error.Disconnected;
+        self.rebindPointers();
+        return self.dual.core(self.selected_core) orelse return error.Unsupported;
     }
 
     /// Re-seat internal `MemAp.dp` pointers after moving `LiveSwdEngine` by value.
@@ -94,6 +113,7 @@ pub const LiveSwdEngine = struct {
             .dpidr = rep.dpidr,
             .cpuid = rep.cpuid,
             .dhcsr = rep.dhcsr,
+            .core = @backingInt(self.selected_core),
         };
         const pnr = rep.pnrText();
         if (pnr.len > 0) out.setPnr(pnr);
@@ -101,35 +121,33 @@ pub const LiveSwdEngine = struct {
     }
 
     pub fn readMem(self: *LiveSwdEngine, addr: u32, buf: []u8) SessionError!void {
-        if (!self.connected) return error.Disconnected;
-        self.rebindPointers();
-        self.dual.cpu0.cleanDcacheRange(addr, buf.len) catch |e| return mapSwdError(e);
+        const core = try self.activeCore();
+        core.cleanDcacheRange(addr, buf.len) catch |e| return mapSwdError(e);
         if (buf.len == 4 and (addr & 3) == 0) {
-            const w = self.dual.cpu0.mem.read32(addr) catch |e| return mapSwdError(e);
+            const w = core.mem.read32(addr) catch |e| return mapSwdError(e);
             std.mem.writeInt(u32, buf[0..4], w, .little);
             return;
         }
-        self.dual.cpu0.mem.readBytes(addr, buf) catch |e| return mapSwdError(e);
+        core.mem.readBytes(addr, buf) catch |e| return mapSwdError(e);
     }
 
     /// Write target memory, preserving exact 8/16/32-bit bus width for aligned MMIO writes
     /// and maintaining L1 D-Cache coherency for SRAM writes when `SCB.CCR.DC == 1`.
     pub fn writeMem(self: *LiveSwdEngine, addr: u32, data: []const u8) SessionError!void {
-        if (!self.connected) return error.Disconnected;
-        self.rebindPointers();
-        self.dual.cpu0.cleanDcacheRange(addr, data.len) catch |e| return mapSwdError(e);
+        const core = try self.activeCore();
+        core.cleanDcacheRange(addr, data.len) catch |e| return mapSwdError(e);
         if (data.len == 1) {
-            self.dual.cpu0.mem.write8(addr, data[0]) catch |e| return mapSwdError(e);
+            core.mem.write8(addr, data[0]) catch |e| return mapSwdError(e);
         } else if (data.len == 2 and (addr & 1) == 0) {
             const v = std.mem.readInt(u16, data[0..2], .little);
-            self.dual.cpu0.mem.write16(addr, v) catch |e| return mapSwdError(e);
+            core.mem.write16(addr, v) catch |e| return mapSwdError(e);
         } else if (data.len == 4 and (addr & 3) == 0) {
             const v = std.mem.readInt(u32, data[0..4], .little);
-            self.dual.cpu0.mem.write32(addr, v) catch |e| return mapSwdError(e);
+            core.mem.write32(addr, v) catch |e| return mapSwdError(e);
         } else {
-            self.dual.cpu0.mem.writeBytes(addr, data) catch |e| return mapSwdError(e);
+            core.mem.writeBytes(addr, data) catch |e| return mapSwdError(e);
         }
-        self.dual.cpu0.cleanInvalidateDcacheRange(addr, data.len) catch |e| return mapSwdError(e);
+        core.cleanInvalidateDcacheRange(addr, data.len) catch |e| return mapSwdError(e);
     }
 
     pub fn programSegment(self: *LiveSwdEngine, dev: target.DeviceId, addr: u32, data: []const u8) SessionError!void {
@@ -151,25 +169,138 @@ pub const LiveSwdEngine = struct {
     }
 
     pub fn halt(self: *LiveSwdEngine) SessionError!void {
-        if (!self.connected) return error.Disconnected;
-        self.rebindPointers();
-        self.dual.cpu0.halt() catch |e| return mapSwdError(e);
+        const core = try self.activeCore();
+        core.halt() catch |e| return mapSwdError(e);
     }
 
     pub fn resumeCore(self: *LiveSwdEngine) SessionError!void {
-        if (!self.connected) return error.Disconnected;
-        self.rebindPointers();
-        self.dual.cpu0.resumeCore() catch |e| return mapSwdError(e);
+        const core = try self.activeCore();
+        core.resumeCore() catch |e| return mapSwdError(e);
     }
 
-    pub fn reset(self: *LiveSwdEngine, halt_after: bool) SessionError!void {
+    pub fn reset(self: *LiveSwdEngine, halt_after: bool, mode: swd.types.ResetMode) SessionError!void {
+        const core = try self.activeCore();
+        core.resetWithMode(mode, halt_after) catch |e| return mapSwdError(e);
+    }
+
+    pub fn faultDump(
+        self: *LiveSwdEngine,
+        sel: swd.fault.CoreSelect,
+        resume_after: bool,
+    ) SessionError!cli_session.FaultDumpResult {
         if (!self.connected) return error.Disconnected;
         self.rebindPointers();
-        if (halt_after) {
-            self.dual.cpu0.resetHalt() catch |e| return mapSwdError(e);
-        } else {
-            self.dual.cpu0.resetRun() catch |e| return mapSwdError(e);
+        var res = cli_session.FaultDumpResult{};
+        switch (sel) {
+            .cpu0 => {
+                res.cores[0] = swd.fault.captureCore(&self.dual.cpu0, 0, resume_after) catch |e| return mapSwdError(e);
+                res.count = 1;
+            },
+            .cpu1 => {
+                const c1 = self.dual.core(.cpu1) orelse return error.Unsupported;
+                res.cores[0] = swd.fault.captureCore(c1, 1, resume_after) catch |e| return mapSwdError(e);
+                res.count = 1;
+            },
+            .all => {
+                res.cores[0] = swd.fault.captureCore(&self.dual.cpu0, 0, resume_after) catch |e| return mapSwdError(e);
+                res.count = 1;
+                if (self.dual.core(.cpu1)) |c1| {
+                    res.cores[1] = swd.fault.captureCore(c1, 1, resume_after) catch |e| return mapSwdError(e);
+                    res.count = 2;
+                }
+            },
         }
+        return res;
+    }
+
+    pub fn captureSwo(
+        self: *LiveSwdEngine,
+        alloc: std.mem.Allocator,
+        req: cli_session.SwoCaptureRequest,
+        stream_out: ?*std.Io.Writer,
+        clock: rtt.Clock,
+        uart_port: ?transport.SerialPort,
+    ) SessionError!cli_session.SwoCaptureResult {
+        const core = try self.activeCore();
+        const port_mask: u32 = if (req.port) |p| (@as(u32, 1) << p) else 0xFFFF_FFFF;
+        const acpr = swd.swo.configureTarget(core, .{
+            .cpu_hz = req.cpu_hz,
+            .baud_hz = req.baud_hz,
+            .port_mask = port_mask,
+        }) catch |e| return mapSwdError(e);
+        defer swd.swo.disableTarget(core, null) catch {};
+
+        var applied_baud: u32 = req.baud_hz;
+        if (uart_port) |sp| {
+            sp.setBaud(req.baud_hz) catch return error.IoError;
+        } else {
+            applied_baud = self.dp.wire.startSwo(req.baud_hz) catch |e| return mapSwdError(e);
+        }
+        defer if (uart_port == null) self.dp.wire.stopSwo();
+
+        var dec = swd.swo.ItmDecoder{};
+        var text: std.ArrayList(u8) = .empty;
+        errdefer text.deinit(alloc);
+        var raw_total: usize = 0;
+        var buf: [256]u8 = undefined;
+        const start_ms = clock.nowMs();
+
+        var matched = false;
+        var timed_out = false;
+        while (true) {
+            const n: usize = if (uart_port) |sp|
+                sp.read(&buf, 20) catch |e| switch (e) {
+                    error.Timeout => 0,
+                    else => return error.IoError,
+                }
+            else
+                self.dp.wire.readSwo(&buf, 20) catch |e| switch (e) {
+                    error.Timeout => 0,
+                    else => return mapSwdError(e),
+                };
+
+            if (n > 0) {
+                raw_total += n;
+                const prev_len = text.items.len;
+                if (req.raw) {
+                    text.appendSlice(alloc, buf[0..n]) catch return error.OutOfMemory;
+                } else {
+                    _ = swd.swo.extractStimulusBytes(&dec, buf[0..n], req.port, alloc, &text) catch return error.OutOfMemory;
+                }
+                if (stream_out) |w| {
+                    if (text.items.len > prev_len) {
+                        w.writeAll(text.items[prev_len..]) catch {};
+                        w.flush() catch {};
+                    }
+                }
+                if (req.until_pattern) |pat| {
+                    if (std.mem.indexOf(u8, text.items, pat) != null) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+
+            if (clock.nowMs() - start_ms >= req.timeout_ms) {
+                timed_out = req.until_pattern != null;
+                break;
+            }
+            if (n == 0) clock.sleepMs(10);
+        }
+
+        const owned = text.toOwnedSlice(alloc) catch return error.OutOfMemory;
+        return .{
+            .status = if (matched) "MATCHED" else if (timed_out) "TIMEOUT" else "OK",
+            .baud_applied = applied_baud,
+            .acpr = acpr,
+            .raw_bytes = raw_total,
+            .packets = dec.packets_decoded,
+            .overflows = dec.overflows,
+            .elapsed_ms = clock.nowMs() - start_ms,
+            .matched = matched,
+            .timed_out = timed_out,
+            .text = owned,
+        };
     }
 
     pub fn makeGdbTarget(self: *LiveSwdEngine, dev: target.DeviceId, policy: safety.Policy) gdb_target.LiveDebugTarget {

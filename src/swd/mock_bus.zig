@@ -34,6 +34,7 @@ pub const ApState = struct {
     tar: u32 = 0,
     tar_hi: u32 = 0,
     tar_writes: u32 = 0,
+    core_regs: [128]u32 = @splat(0),
 };
 
 /// In-memory SWD target implementing real ADIv5.2 DP/AP pipelining (`RDBUFF`)
@@ -302,6 +303,14 @@ pub const MockSwdBus = struct {
             var st: u32 = (raw & 0xF) | (1 << 16); // S_REGRDY
             if ((raw & 0x3) == 0x3 or (raw & 0x5) == 0x5) st |= (1 << 17); // S_HALT
             self.putApWord(ap_idx, 0xE000_EDF0, st);
+        }
+        if (word_addr == 0xE000_EDF4) {
+            const reg_sel: usize = raw & 0x7F;
+            if ((raw & (1 << 16)) != 0) {
+                ap.core_regs[reg_sel] = self.getApWord(ap_idx, 0xE000_EDF8);
+            } else {
+                self.putApWord(ap_idx, 0xE000_EDF8, ap.core_regs[reg_sel]);
+            }
         }
         if (word_addr == 0xE000_ED0C and (raw >> 16) == 0x05FA and (raw & 0x4) != 0) {
             const demcr = self.getApWord(ap_idx, 0xE000_EDFC);

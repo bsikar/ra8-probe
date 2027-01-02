@@ -245,6 +245,32 @@ pub fn wordParity(word: u32) u1 {
     return @truncate(@popCount(word) & 1);
 }
 
+/// Target reset strategy exposed via `--reset-mode`.
+pub const ResetMode = enum {
+    sysresetreq,
+    nsrst,
+    connect_under_reset,
+
+    pub fn parse(raw: []const u8) ?ResetMode {
+        if (std.ascii.eqlIgnoreCase(raw, "sysresetreq")) return .sysresetreq;
+        if (std.ascii.eqlIgnoreCase(raw, "nsrst")) return .nsrst;
+        if (std.ascii.eqlIgnoreCase(raw, "connect-under-reset") or
+            std.ascii.eqlIgnoreCase(raw, "connect_under_reset"))
+        {
+            return .connect_under_reset;
+        }
+        return null;
+    }
+
+    pub fn label(self: ResetMode) []const u8 {
+        return switch (self) {
+            .sysresetreq => "sysresetreq",
+            .nsrst => "nsrst",
+            .connect_under_reset => "connect-under-reset",
+        };
+    }
+};
+
 /// Shared SWD transport and CoreSight protocol error set.
 pub const SwdError = error{
     AckWait,

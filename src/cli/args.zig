@@ -5,10 +5,13 @@
 //! top-level command parser for `ra8_probe`.
 
 const std = @import("std");
+const fault_cmd = @import("fault_cmd.zig");
 const gdb_cmd = @import("gdb_cmd.zig");
 const image = @import("../image/root.zig");
 const parse_cmds = @import("parse_cmds.zig");
 const safety = @import("../safety.zig");
+const swd = @import("../swd/root.zig");
+const swo_cmd = @import("swo_cmd.zig");
 
 /// Deterministic CLI process exit codes across all `ra8_probe` subcommands.
 pub const ExitCode = enum(u8) {
@@ -43,6 +46,7 @@ pub const InfoOpts = struct {
     serial: ?[]const u8 = null,
     speed_khz: u32 = 4000,
     min_vtref_mv: u16 = 2500,
+    core: u8 = 0,
     json: bool = false,
 };
 
@@ -57,6 +61,7 @@ pub const FlashOpts = struct {
     reset: bool = false,
     run: bool = false,
     halt: bool = false,
+    reset_mode: swd.types.ResetMode = .sysresetreq,
     policy: safety.Policy = .{},
     json: bool = false,
 };
@@ -106,6 +111,7 @@ pub const MemprobeOpts = struct {
     target: ?[]const u8 = null,
     serial: ?[]const u8 = null,
     speed_khz: u32 = 1000,
+    core: u8 = 0,
     policy: safety.Policy = .{},
     json: bool = true,
     mode: MemprobeMode,
@@ -115,7 +121,9 @@ pub const ResetOpts = struct {
     target: ?[]const u8 = null,
     serial: ?[]const u8 = null,
     speed_khz: u32 = 4000,
+    core: u8 = 0,
     halt: bool = false,
+    reset_mode: swd.types.ResetMode = .sysresetreq,
     json: bool = false,
 };
 
@@ -127,6 +135,7 @@ pub const WakeOpts = struct {
     delay_ms: u32 = 200,
     elf: ?[]const u8 = null,
     power_cycle: bool = true,
+    reset_mode: swd.types.ResetMode = .connect_under_reset,
     policy: safety.Policy = .{},
     json: bool = false,
 };
@@ -135,17 +144,48 @@ pub const RttOpts = struct {
     target: ?[]const u8 = null,
     serial: ?[]const u8 = null,
     speed_khz: u32 = 4000,
+    core: u8 = 0,
     elf: ?[]const u8 = null,
     channel: u32 = 0,
+    down_channel: u32 = 0,
+    channels: [8]u32 = @splat(0),
+    channel_count: u8 = 0,
     cb_addr: ?u32 = null,
     buf_symbol: ?[]const u8 = null,
     buf_bytes: u32 = 128,
     until_pattern: ?[]const u8 = null,
     negative_pattern: ?[]const u8 = null,
+    send_text: ?[]const u8 = null,
     timeout_ms: u32 = 10_000,
     poll_ms: u32 = 20,
     flash_before: bool = false,
     short_ok: bool = false,
+    stream: bool = false,
+    json: bool = false,
+};
+
+pub const FaultDumpOpts = struct {
+    target: ?[]const u8 = null,
+    serial: ?[]const u8 = null,
+    speed_khz: u32 = 1000,
+    core: swd.fault.CoreSelect = .all,
+    resume_after: bool = false,
+    json: bool = false,
+};
+
+pub const SwoOpts = struct {
+    target: ?[]const u8 = null,
+    serial: ?[]const u8 = null,
+    speed_khz: u32 = 4000,
+    core: u8 = 0,
+    cpu_hz: ?u32 = null,
+    baud_hz: u32 = 2_000_000,
+    port: ?u5 = 0,
+    uart_path: ?[]const u8 = null,
+    until_pattern: ?[]const u8 = null,
+    timeout_ms: u32 = 5_000,
+    stream: bool = false,
+    raw: bool = false,
     json: bool = false,
 };
 
@@ -192,6 +232,8 @@ pub const Command = union(enum) {
     rtt: RttOpts,
     boot: BootOpts,
     gdb: GdbOpts,
+    fault_dump: FaultDumpOpts,
+    swo: SwoOpts,
 };
 
 pub const usage_text =
@@ -201,14 +243,16 @@ pub const usage_text =
     \\
     \\Commands:
     \\  list        Enumerate attached debug/boot probes (VID:PID, serial, transport, VCOM)
-    \\  info        Read-only non-halting health check (VTref, DPIDR, CPUID, lockup, PNR)
-    \\  flash       Program .elf/.hex/.bin image with Option-Setting/OTP safety fence
+    \\  info        Read-only non-halting health check (--core 0|1, VTref, DPIDR, CPUID, PNR)
+    \\  fault-dump  Capture Cortex-M85/M33 core & CoreSight fault registers (--core 0|1|all)
+    \\  flash       Program .elf/.hex/.bin image (MRAM/FACI/OSPI-B) with safety fence
     \\  verify      Byte-exact readback verification against target memory
-    \\  erase       Code MRAM 0xFF fill or Flash sector/chip erase with safety fence
-    \\  memprobe    read32/write32 or ELF symbol counter polling with JSON receipt
-    \\  reset       Reset target (--halt or --run)
+    \\  erase       Code MRAM 0xFF fill, Flash, or OSPI-B erase with safety fence
+    \\  memprobe    read32/write32 or ELF symbol counter polling (--core 0|1)
+    \\  reset       Reset target (--halt|--run, --reset-mode sysresetreq|nsrst|connect-under-reset)
     \\  wake        Deep Software Standby POR recovery loop with LPSCR clear
-    \\  rtt         Live non-halting SEGGER RTT scrape or --buf-symbol dump
+    \\  rtt         Live non-halting SEGGER RTT scrape (--stream, --send, --core 0|1)
+    \\  swo         TPIU/ITM SWO trace capture (--baud, --port, --uart, --stream)
     \\  boot        USB-CDC / SCI ROM bootloader (info, dlm, flash, erase)
     \\  gdb         Multi-core GDB RSP server (default 127.0.0.1:2331)
     \\  targets     List supported Renesas RA targets from ra8_target_model
@@ -239,6 +283,8 @@ pub fn parse(argv: []const []const u8) ParseError!Command {
     if (std.mem.eql(u8, cmd, "rtt")) return .{ .rtt = try parse_cmds.parseRtt(rest) };
     if (std.mem.eql(u8, cmd, "boot")) return .{ .boot = try parse_cmds.parseBoot(rest) };
     if (std.mem.eql(u8, cmd, "gdb")) return .{ .gdb = try gdb_cmd.parseGdb(rest) };
+    if (std.mem.eql(u8, cmd, "fault-dump") or std.mem.eql(u8, cmd, "fault")) return .{ .fault_dump = try fault_cmd.parseFaultDump(rest) };
+    if (std.mem.eql(u8, cmd, "swo")) return .{ .swo = try swo_cmd.parseSwo(rest) };
     return error.UnknownCommand;
 }
 
@@ -275,6 +321,16 @@ pub fn parseU32(raw: []const u8) ParseError!u32 {
         return std.fmt.parseInt(u32, raw[2..], 16) catch return error.InvalidNumber;
     }
     return std.fmt.parseInt(u32, raw, 10) catch return error.InvalidNumber;
+}
+
+pub fn parseCoreIndex(raw: []const u8) ParseError!u8 {
+    if (std.mem.eql(u8, raw, "0") or std.ascii.eqlIgnoreCase(raw, "cpu0")) return 0;
+    if (std.mem.eql(u8, raw, "1") or std.ascii.eqlIgnoreCase(raw, "cpu1")) return 1;
+    return error.InvalidNumber;
+}
+
+pub fn parseResetMode(raw: []const u8) ParseError!swd.types.ResetMode {
+    return swd.types.ResetMode.parse(raw) orelse error.InvalidFormat;
 }
 
 pub fn nextVal(args: []const []const u8, idx: *usize) ParseError![]const u8 {

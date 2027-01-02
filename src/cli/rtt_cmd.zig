@@ -44,7 +44,7 @@ pub fn run(
         };
     }
 
-    _ = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz }) catch |e| {
+    _ = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz, .core = opts.core }) catch |e| {
         return cmds.failSession(err_out, "rtt", e);
     };
     defer sess.disconnect();
@@ -102,7 +102,7 @@ fn flashAndRun(
     if (cmds.programSegments(alloc, sess, info, segments, "rtt flash", err_out)) |code| return code;
     const mismatch = cmds.verifySegments(alloc, sess, segments) catch |e| return cmds.failSession(err_out, "rtt verify", e);
     if (mismatch != null) return .verify_failed;
-    sess.reset(false) catch |e| return cmds.failSession(err_out, "rtt reset", e);
+    sess.reset(false, .sysresetreq) catch |e| return cmds.failSession(err_out, "rtt reset", e);
     return null;
 }
 
@@ -124,20 +124,168 @@ fn runLiveRtt(
     };
 
     var rtt_sess = rtt.RttSession.init(sess.rttMem(), info, found.cb);
+    var bytes_sent: usize = 0;
+    if (opts.send_text) |payload| {
+        bytes_sent = writeDownAll(&rtt_sess, opts.down_channel, payload, opts.timeout_ms, opts.poll_ms, sess.rttClock()) catch |e| {
+            err_out.print("rtt: down-channel write failed ({s})\n", .{@errorName(e)}) catch {};
+            return if (e == error.Timeout) .timeout else .err;
+        };
+    }
+
     var collected: std.ArrayList(u8) = .empty;
     defer collected.deinit(alloc);
 
-    const res = rtt_sess.pollUntil(alloc, opts.channel, &collected, .{
-        .until_pattern = opts.until_pattern,
-        .negative_pattern = opts.negative_pattern,
-        .timeout_ms = opts.timeout_ms,
-        .poll_interval_ms = opts.poll_ms,
-    }, sess.rttClock()) catch |e| {
-        err_out.print("rtt: poll failed ({s})\n", .{@errorName(e)}) catch {};
-        return if (e == error.Timeout) .timeout else .err;
-    };
+    const res = if (opts.channel_count > 1)
+        pollMultiChannel(alloc, &rtt_sess, opts, &collected, sess.rttClock(), out) catch |e| {
+            err_out.print("rtt: multi-channel poll failed ({s})\n", .{@errorName(e)}) catch {};
+            return if (e == error.Timeout) .timeout else .err;
+        }
+    else if (opts.send_text != null and opts.until_pattern == null and opts.negative_pattern == null and !opts.stream)
+        drainOnce(alloc, &rtt_sess, opts.channel, &collected) catch |e| {
+            err_out.print("rtt: drain failed ({s})\n", .{@errorName(e)}) catch {};
+            return if (e == error.Timeout) .timeout else .err;
+        }
+    else if (opts.stream and opts.json)
+        pollStreamJson(alloc, &rtt_sess, opts, &collected, sess.rttClock(), out) catch |e| {
+            err_out.print("rtt: stream poll failed ({s})\n", .{@errorName(e)}) catch {};
+            return if (e == error.Timeout) .timeout else .err;
+        }
+    else
+        rtt_sess.pollUntil(alloc, opts.channel, &collected, .{
+            .until_pattern = opts.until_pattern,
+            .negative_pattern = opts.negative_pattern,
+            .timeout_ms = opts.timeout_ms,
+            .poll_interval_ms = opts.poll_ms,
+            .stream_out = if (opts.stream and !opts.json) out else null,
+        }, sess.rttClock()) catch |e| {
+            err_out.print("rtt: poll failed ({s})\n", .{@errorName(e)}) catch {};
+            return if (e == error.Timeout) .timeout else .err;
+        };
 
-    return emitRttResult(opts, "live_rtt", info.name, found.cb.addr, collected.items, res, out, err_out);
+    const mode_label: []const u8 = if (opts.stream) "live_rtt_stream" else "live_rtt";
+    return emitRttResult(opts, mode_label, info.name, found.cb.addr, collected.items, bytes_sent, res, out, err_out);
+}
+
+fn writeDownAll(
+    rtt_sess: *rtt.RttSession,
+    down_ch: u32,
+    data: []const u8,
+    timeout_ms: u32,
+    poll_ms: u32,
+    clock: rtt.Clock,
+) !usize {
+    const start = clock.nowMs();
+    var sent: usize = 0;
+    while (sent < data.len) {
+        const n = try rtt_sess.writeDown(down_ch, data[sent..]);
+        if (n > 0) {
+            sent += n;
+            continue;
+        }
+        if (clock.nowMs() - start >= timeout_ms) return error.Timeout;
+        clock.sleepMs(if (poll_ms == 0) 5 else poll_ms);
+    }
+    return sent;
+}
+
+fn drainOnce(
+    alloc: std.mem.Allocator,
+    rtt_sess: *rtt.RttSession,
+    ch: u32,
+    collected: *std.ArrayList(u8),
+) !rtt.PollResult {
+    var chunk: [512]u8 = undefined;
+    const r = try rtt_sess.readUp(ch, &chunk);
+    if (r.bytes_read > 0) try collected.appendSlice(alloc, chunk[0..r.bytes_read]);
+    return .{ .status = .drained, .overwritten = r.overwritten, .elapsed_ms = 0 };
+}
+
+fn pollStreamJson(
+    alloc: std.mem.Allocator,
+    rtt_sess: *rtt.RttSession,
+    opts: args.RttOpts,
+    collected: *std.ArrayList(u8),
+    clock: rtt.Clock,
+    out: *std.Io.Writer,
+) !rtt.PollResult {
+    const start = clock.nowMs();
+    var overwritten = false;
+    var chunk: [512]u8 = undefined;
+    while (true) {
+        const r = try rtt_sess.readUp(opts.channel, &chunk);
+        if (r.overwritten) overwritten = true;
+        if (r.bytes_read > 0) {
+            const slice = chunk[0..r.bytes_read];
+            try collected.appendSlice(alloc, slice);
+            json.writeLine(out, json.RttStreamChunk{ .channel = opts.channel, .bytes = slice.len, .text = slice }) catch {};
+            out.flush() catch {};
+        }
+        if (opts.negative_pattern) |neg| {
+            if (rtt.matchesAnyPipePattern(collected.items, neg)) {
+                return .{ .status = .negative_matched, .overwritten = overwritten, .elapsed_ms = clock.nowMs() - start };
+            }
+        }
+        if (opts.until_pattern) |pat| {
+            if (std.mem.indexOf(u8, collected.items, pat) != null) {
+                return .{ .status = .matched, .overwritten = overwritten, .elapsed_ms = clock.nowMs() - start };
+            }
+        }
+        const elapsed = clock.nowMs() - start;
+        if (elapsed >= opts.timeout_ms) {
+            return .{ .status = if (opts.until_pattern != null) .timed_out else .drained, .overwritten = overwritten, .elapsed_ms = elapsed };
+        }
+        clock.sleepMs(if (opts.poll_ms == 0) 1 else opts.poll_ms);
+    }
+}
+
+fn pollMultiChannel(
+    alloc: std.mem.Allocator,
+    rtt_sess: *rtt.RttSession,
+    opts: args.RttOpts,
+    collected: *std.ArrayList(u8),
+    clock: rtt.Clock,
+    out: *std.Io.Writer,
+) !rtt.PollResult {
+    const start = clock.nowMs();
+    var overwritten = false;
+    var chunk: [512]u8 = undefined;
+    while (true) {
+        for (opts.channels[0..opts.channel_count]) |ch| {
+            const r = try rtt_sess.readUp(ch, &chunk);
+            if (r.overwritten) overwritten = true;
+            if (r.bytes_read > 0) {
+                const slice = chunk[0..r.bytes_read];
+                var pfx_buf: [16]u8 = undefined;
+                const pfx = std.fmt.bufPrint(&pfx_buf, "[ch{d}] ", .{ch}) catch "";
+                try collected.appendSlice(alloc, pfx);
+                try collected.appendSlice(alloc, slice);
+                if (opts.stream) {
+                    if (opts.json) {
+                        json.writeLine(out, json.RttStreamChunk{ .channel = ch, .bytes = slice.len, .text = slice }) catch {};
+                    } else {
+                        out.writeAll(pfx) catch {};
+                        out.writeAll(slice) catch {};
+                    }
+                    out.flush() catch {};
+                }
+            }
+        }
+        if (opts.negative_pattern) |neg| {
+            if (rtt.matchesAnyPipePattern(collected.items, neg)) {
+                return .{ .status = .negative_matched, .overwritten = overwritten, .elapsed_ms = clock.nowMs() - start };
+            }
+        }
+        if (opts.until_pattern) |pat| {
+            if (std.mem.indexOf(u8, collected.items, pat) != null) {
+                return .{ .status = .matched, .overwritten = overwritten, .elapsed_ms = clock.nowMs() - start };
+            }
+        }
+        const elapsed = clock.nowMs() - start;
+        if (elapsed >= opts.timeout_ms) {
+            return .{ .status = if (opts.until_pattern != null) .timed_out else .drained, .overwritten = overwritten, .elapsed_ms = elapsed };
+        }
+        clock.sleepMs(if (opts.poll_ms == 0) 1 else opts.poll_ms);
+    }
 }
 
 fn runSymbolDump(
@@ -193,7 +341,7 @@ fn runSymbolDump(
     }
 
     const res = rtt.PollResult{ .status = status, .overwritten = false, .elapsed_ms = sess.nowMs() - start };
-    return emitRttResult(opts, "symbol_dump", info.name, sym.addr, clean.items, res, out, err_out);
+    return emitRttResult(opts, "symbol_dump", info.name, sym.addr, clean.items, 0, res, out, err_out);
 }
 
 fn emitRttResult(
@@ -202,6 +350,7 @@ fn emitRttResult(
     target_name: []const u8,
     addr: u32,
     text: []const u8,
+    bytes_sent: usize,
     res: rtt.PollResult,
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
@@ -218,12 +367,15 @@ fn emitRttResult(
             .mode = mode,
             .target = target_name,
             .addr = addr,
+            .core = opts.core,
             .bytes_read = text.len,
+            .bytes_sent = bytes_sent,
+            .streamed = opts.stream,
             .overwritten = res.overwritten,
             .elapsed_ms = res.elapsed_ms,
             .text = text,
         }) catch return .err;
-    } else if (text.len > 0) {
+    } else if (!opts.stream and text.len > 0) {
         out.writeAll(text) catch return .err;
         if (text[text.len - 1] != '\n') out.writeByte('\n') catch return .err;
     }
@@ -276,4 +428,23 @@ test "rtt subcommand supports live _SEGGER_RTT scrape, timeout, and --buf-symbol
     m4.addFile("ra4_opt.elf", bad_ra4_elf);
     const flash_cmd = try args.parse(&.{ "rtt", "--elf", "ra4_opt.elf", "--flash" });
     try std.testing.expectEqual(ExitCode.safety_refused, run(alloc, flash_cmd.rtt, m4.session(), &out.writer, &err.writer));
+
+    // 5. RTT --send down-channel + --stream live stdout + --core 1.
+    var m2 = mock.MockSession.initDefault(.ra8d2);
+    var ram2 = m2.sramRam();
+    try ram2.writeSlice(0x2200_0200, "pong!\n");
+    try ram2.installBlock(
+        0x2200_0040,
+        .{ .buf_ptr = 0x2200_0200, .size = 128, .wr_off = 6, .rd_off = 0 },
+        .{ .buf_ptr = 0x2200_0300, .size = 64, .wr_off = 0, .rd_off = 0 },
+    );
+    out.clearRetainingCapacity();
+    const send_stream = try args.parse(&.{
+        "rtt",    "--target", "ra8d2",          "--core", "1",        "--addr",  "0x22000040",
+        "--send", "ping\n",   "--down-channel", "0",      "--stream", "--until", "pong!",
+    });
+    try std.testing.expectEqual(ExitCode.ok, run(alloc, send_stream.rtt, m2.session(), &out.writer, &err.writer));
+    try std.testing.expectEqual(@as(u8, 1), m2.selected_core);
+    try std.testing.expectEqualStrings("pong!\n", out.written());
+    try std.testing.expectEqualStrings("ping\n", m2.sram_mem[0x300..0x305]);
 }

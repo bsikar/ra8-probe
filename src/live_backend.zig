@@ -66,6 +66,8 @@ pub const HostBackend = struct {
         .sleepMs = sleepMsImpl,
         .nowMs = nowMsImpl,
         .serveGdb = serveGdbImpl,
+        .faultDump = faultDumpImpl,
+        .captureSwo = captureSwoImpl,
     };
 
     fn listProbesImpl(ptr: *anyopaque, alloc: std.mem.Allocator) SessionError![]probe.transport.ProbeInfo {
@@ -134,9 +136,38 @@ pub const HostBackend = struct {
         return if (self.engine) |*e| e.resumeCore() else error.Disconnected;
     }
 
-    fn resetImpl(ptr: *anyopaque, halt_after: bool) SessionError!void {
+    fn resetImpl(ptr: *anyopaque, halt_after: bool, mode: probe.swd.types.ResetMode) SessionError!void {
         const self: *HostBackend = @ptrCast(@alignCast(ptr));
-        return if (self.engine) |*e| e.reset(halt_after) else error.Disconnected;
+        return if (self.engine) |*e| e.reset(halt_after, mode) else error.Disconnected;
+    }
+
+    fn faultDumpImpl(
+        ptr: *anyopaque,
+        sel: probe.swd.fault.CoreSelect,
+        resume_after: bool,
+    ) SessionError!cli.session.FaultDumpResult {
+        const self: *HostBackend = @ptrCast(@alignCast(ptr));
+        return if (self.engine) |*e| e.faultDump(sel, resume_after) else error.Disconnected;
+    }
+
+    fn captureSwoImpl(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        req: cli.session.SwoCaptureRequest,
+        stream_out: ?*std.Io.Writer,
+    ) SessionError!cli.session.SwoCaptureResult {
+        const self: *HostBackend = @ptrCast(@alignCast(ptr));
+        const eng = &(self.engine orelse return error.Disconnected);
+        const sess = self.session();
+        if (req.uart_path) |path| {
+            const p = host.serial.Port.open(path, .{ .baud_rate = req.baud_hz, .read_timeout_ms = 20 }) catch {
+                return error.ProbeNotFound;
+            };
+            var adapter = live_tx.HostSerialAdapter{ .port = p };
+            defer adapter.port.close();
+            return eng.captureSwo(alloc, req, stream_out, sess.rttClock(), adapter.serialPort());
+        }
+        return eng.captureSwo(alloc, req, stream_out, sess.rttClock(), null);
     }
 
     fn powerCycleImpl(_: *anyopaque) SessionError!void {

@@ -140,6 +140,7 @@ fn coreFromDiscovered(dp: *DebugPort, info: rom_table.DiscoveredCore) Core {
     if (info.scs_base) |s| c.scs_base = s;
     if (info.fpb_base) |f| c.fpb_base = f;
     if (info.dwt_base) |d| c.dwt_base = d;
+    if (info.itm_base) |itm| c.itm_base = itm;
     return c;
 }
 

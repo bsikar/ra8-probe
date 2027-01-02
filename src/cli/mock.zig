@@ -7,7 +7,8 @@
 const std = @import("std");
 const rtt = @import("../rtt/root.zig");
 const sess_mod = @import("session.zig");
-const swd_types = @import("../swd/types.zig");
+const swd = @import("../swd/root.zig");
+const swd_types = swd.types;
 const target = @import("../target.zig");
 const transport = @import("../transport.zig");
 
@@ -28,6 +29,12 @@ pub const MockSession = struct {
     probes: [8]transport.ProbeInfo = undefined,
     probe_count: usize = 0,
     health: sess_mod.TargetHealth = .{},
+    cpu1_cpuid: ?u32 = null,
+    selected_core: u8 = 0,
+    last_reset_mode: swd_types.ResetMode = .sysresetreq,
+    fault_snaps: [2]swd.fault.CoreFaultSnapshot = .{ .{}, .{} },
+    swo_raw: [256]u8 = @splat(0),
+    swo_len: usize = 0,
     boot_info: sess_mod.BootInfo = .{ .device = .ra8d2, .dlm_state = "OEM_PL2", .security_flags = 0x01, .idau_boundary = 0x0208_0000 },
     code_base: u32 = 0x0200_0000,
     code_mem: [4096]u8 = @splat(0xFF),
@@ -65,6 +72,11 @@ pub const MockSession = struct {
             .dhcsr = 0,
         };
         m.health.setPnr(info.part_number);
+        m.cpu1_cpuid = info.cpu1_cpuid;
+        m.fault_snaps[0] = .{ .core_index = 0, .cpuid = info.cpu0_cpuid };
+        if (info.cpu1_cpuid) |c1| {
+            m.fault_snaps[1] = .{ .core_index = 1, .cpuid = c1 };
+        }
         var p = transport.ProbeInfo.init(.jlink_ob_usb, 0x1366, 0x0105, "001086567198", "J-Link OB");
         p.setVcomPath("/dev/serial/by-id/usb-SEGGER_J-Link_001086567198-if00");
         m.addProbe(p);
@@ -93,6 +105,12 @@ pub const MockSession = struct {
         return .{ .base = self.sram_base, .bytes = &self.sram_mem };
     }
 
+    pub fn setSwoBytes(self: *MockSession, data: []const u8) void {
+        const n = @min(data.len, self.swo_raw.len);
+        @memcpy(self.swo_raw[0..n], data[0..n]);
+        self.swo_len = n;
+    }
+
     pub fn session(self: *MockSession) sess_mod.ProbeSession {
         return .{ .ptr = self, .vtable = &vtable };
     }
@@ -119,6 +137,8 @@ pub const MockSession = struct {
         .sleepMs = sleepMsImpl,
         .nowMs = nowMsImpl,
         .serveGdb = serveGdbImpl,
+        .faultDump = faultDumpImpl,
+        .captureSwo = captureSwoImpl,
     };
 
     fn listProbesImpl(ptr: *anyopaque, alloc: std.mem.Allocator) SessionError![]transport.ProbeInfo {
@@ -132,6 +152,13 @@ pub const MockSession = struct {
         if (self.fail_connect_count > 0) {
             self.fail_connect_count -= 1;
             return error.Timeout;
+        }
+        if (opts.core == 1 and self.cpu1_cpuid == null) return error.Unsupported;
+        if (opts.core > 1) return error.Unsupported;
+        self.selected_core = opts.core;
+        if (opts.under_reset) {
+            self.halted = true;
+            self.last_reset_mode = .connect_under_reset;
         }
         self.swd_wire.wire().connect(opts.speed_khz * 1000) catch return error.IoError;
         self.connected = true;
@@ -148,6 +175,10 @@ pub const MockSession = struct {
         const self: *MockSession = @ptrCast(@alignCast(ptr));
         if (!self.connected) return error.Disconnected;
         var h = self.health;
+        h.core = self.selected_core;
+        if (self.selected_core == 1) {
+            if (self.cpu1_cpuid) |c1| h.cpuid = c1;
+        }
         if (self.halted) h.dhcsr |= sess_mod.TargetHealth.dhcsr_s_halt;
         return h;
     }
@@ -235,11 +266,80 @@ pub const MockSession = struct {
         self.halted = false;
     }
 
-    fn resetImpl(ptr: *anyopaque, halt_after: bool) SessionError!void {
+    fn resetImpl(ptr: *anyopaque, halt_after: bool, mode: swd_types.ResetMode) SessionError!void {
         const self: *MockSession = @ptrCast(@alignCast(ptr));
         if (!self.connected) return error.Disconnected;
         self.reset_count += 1;
+        self.last_reset_mode = mode;
         self.halted = halt_after;
+    }
+
+    fn faultDumpImpl(ptr: *anyopaque, sel: swd.fault.CoreSelect, resume_after: bool) SessionError!sess_mod.FaultDumpResult {
+        const self: *MockSession = @ptrCast(@alignCast(ptr));
+        if (!self.connected) return error.Disconnected;
+        if (!resume_after) self.halted = true;
+        var res = sess_mod.FaultDumpResult{};
+        switch (sel) {
+            .cpu0 => {
+                res.cores[0] = self.fault_snaps[0];
+                res.count = 1;
+            },
+            .cpu1 => {
+                if (self.cpu1_cpuid == null) return error.Unsupported;
+                res.cores[0] = self.fault_snaps[1];
+                res.count = 1;
+            },
+            .all => {
+                res.cores[0] = self.fault_snaps[0];
+                res.count = 1;
+                if (self.cpu1_cpuid != null) {
+                    res.cores[1] = self.fault_snaps[1];
+                    res.count = 2;
+                }
+            },
+        }
+        return res;
+    }
+
+    fn captureSwoImpl(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        req: sess_mod.SwoCaptureRequest,
+        stream_out: ?*std.Io.Writer,
+    ) SessionError!sess_mod.SwoCaptureResult {
+        const self: *MockSession = @ptrCast(@alignCast(ptr));
+        if (!self.connected) return error.Disconnected;
+        const acpr = swd.swo.computeAcpr(req.cpu_hz, req.baud_hz) catch return error.IoError;
+        var dec = swd.swo.ItmDecoder{};
+        var text: std.ArrayList(u8) = .empty;
+        errdefer text.deinit(alloc);
+        const raw = self.swo_raw[0..self.swo_len];
+        if (req.raw) {
+            text.appendSlice(alloc, raw) catch return error.OutOfMemory;
+        } else {
+            _ = swd.swo.extractStimulusBytes(&dec, raw, req.port, alloc, &text) catch return error.OutOfMemory;
+        }
+        if (stream_out) |w| {
+            if (text.items.len > 0) {
+                w.writeAll(text.items) catch {};
+                w.flush() catch {};
+            }
+        }
+        const matched = if (req.until_pattern) |pat| std.mem.indexOf(u8, text.items, pat) != null else false;
+        const timed_out = req.until_pattern != null and !matched;
+        const owned = text.toOwnedSlice(alloc) catch return error.OutOfMemory;
+        return .{
+            .status = if (matched) "MATCHED" else if (timed_out) "TIMEOUT" else "OK",
+            .baud_applied = req.baud_hz,
+            .acpr = acpr,
+            .raw_bytes = raw.len,
+            .packets = dec.packets_decoded,
+            .overflows = dec.overflows,
+            .elapsed_ms = if (timed_out) req.timeout_ms else 5,
+            .matched = matched,
+            .timed_out = timed_out,
+            .text = owned,
+        };
     }
 
     fn powerCycleImpl(ptr: *anyopaque) SessionError!void {

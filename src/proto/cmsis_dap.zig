@@ -21,6 +21,12 @@ pub const cmd_swj_pins: u8 = 0x10;
 pub const cmd_swj_clock: u8 = 0x11;
 pub const cmd_swj_sequence: u8 = 0x12;
 pub const cmd_swd_configure: u8 = 0x13;
+pub const cmd_swo_transport: u8 = 0x17;
+pub const cmd_swo_mode: u8 = 0x18;
+pub const cmd_swo_baudrate: u8 = 0x19;
+pub const cmd_swo_control: u8 = 0x1A;
+pub const cmd_swo_status: u8 = 0x1B;
+pub const cmd_swo_data: u8 = 0x1D;
 
 pub const dap_ok: u8 = 0x00;
 pub const port_swd: u8 = 0x01;
@@ -76,6 +82,9 @@ pub const CmsisDap = struct {
                 .transferBlock = wireTransferBlock,
                 .setReset = wireSetReset,
                 .readVtrefMv = wireReadVtrefMv,
+                .startSwo = wireStartSwo,
+                .stopSwo = wireStopSwo,
+                .readSwo = wireReadSwo,
             },
         };
     }
@@ -169,6 +178,41 @@ pub const CmsisDap = struct {
         std.mem.writeInt(u32, tx[2..6], flags, .little);
         var rx: [64]u8 = undefined;
         try expectStatusOk(try self.exchange(&tx, &rx));
+    }
+
+    pub fn swoStart(self: *CmsisDap, baud_hz: u32) swd_types.SwdError!u32 {
+        var rx: [64]u8 = undefined;
+        // Transport 1 = DAP_SWO_Data command; Mode 1 = UART/NRZ.
+        try expectStatusOk(try self.exchange(&.{ cmd_swo_transport, 0x01 }, &rx));
+        try expectStatusOk(try self.exchange(&.{ cmd_swo_mode, 0x01 }, &rx));
+        var tx_baud: [5]u8 = .{ cmd_swo_baudrate, 0, 0, 0, 0 };
+        std.mem.writeInt(u32, tx_baud[1..5], baud_hz, .little);
+        const br_resp = try self.exchange(&tx_baud, &rx);
+        if (br_resp.len < 5) return error.ProtocolError;
+        const applied = std.mem.readInt(u32, br_resp[1..5], .little);
+        if (applied == 0) return error.Unsupported;
+        try expectStatusOk(try self.exchange(&.{ cmd_swo_control, 0x01 }, &rx));
+        return applied;
+    }
+
+    pub fn swoStop(self: *CmsisDap) swd_types.SwdError!void {
+        var rx: [64]u8 = undefined;
+        try expectStatusOk(try self.exchange(&.{ cmd_swo_control, 0x00 }, &rx));
+    }
+
+    pub fn swoReadData(self: *CmsisDap, out: []u8) swd_types.SwdError!usize {
+        if (out.len == 0) return 0;
+        const max_ask: u16 = @intCast(@min(out.len, @min(@as(usize, 500), self.packet_size -| 4)));
+        var tx: [3]u8 = .{ cmd_swo_data, 0, 0 };
+        std.mem.writeInt(u16, tx[1..3], max_ask, .little);
+        var rx: [512]u8 = undefined;
+        const resp = try self.exchange(&tx, &rx);
+        if (resp.len < 4) return error.ProtocolError;
+        const count: usize = std.mem.readInt(u16, resp[2..4], .little);
+        if (resp.len < 4 + count) return error.ProtocolError;
+        const take = @min(count, out.len);
+        @memcpy(out[0..take], resp[4 .. 4 + take]);
+        return take;
     }
 
     pub fn transferBatch(self: *CmsisDap, reqs: []const swd_types.TransferRequest) swd_types.SwdError!TransferResult {
@@ -298,6 +342,18 @@ pub const CmsisDap = struct {
     fn wireReadVtrefMv(_: *anyopaque) swd_types.SwdError!?u16 {
         return null;
     }
+
+    fn wireStartSwo(ptr: *anyopaque, baud_hz: u32) swd_types.SwdError!u32 {
+        return @as(*CmsisDap, @ptrCast(@alignCast(ptr))).swoStart(baud_hz);
+    }
+
+    fn wireStopSwo(ptr: *anyopaque) void {
+        _ = @as(*CmsisDap, @ptrCast(@alignCast(ptr))).swoStop() catch {};
+    }
+
+    fn wireReadSwo(ptr: *anyopaque, out: []u8, _: u32) swd_types.SwdError!usize {
+        return @as(*CmsisDap, @ptrCast(@alignCast(ptr))).swoReadData(out);
+    }
 };
 
 pub fn encodeTransferReq(req: swd_types.TransferRequest) u8 {
@@ -376,4 +432,24 @@ test "CMSIS-DAP v1 HID pads 64-byte frames and decodes transferBlock and AckFaul
 
     try std.testing.expectError(error.AckFault, swd.transfer(swd_types.TransferRequest.apRead(swd_types.mem_ap.drw)));
     try std.testing.expect(try dap.resetTarget());
+}
+
+test "CMSIS-DAP SWO start, data read, and stop encode protocol frames cleanly" {
+    const steps = [_]wire.MockRxStep{
+        .{ .bytes = &.{ cmd_swo_transport, dap_ok } },
+        .{ .bytes = &.{ cmd_swo_mode, dap_ok } },
+        .{ .bytes = &.{ cmd_swo_baudrate, 0x80, 0x84, 0x1E, 0x00 } }, // 2_000_000 Hz
+        .{ .bytes = &.{ cmd_swo_control, dap_ok } },
+        .{ .bytes = &.{ cmd_swo_data, 0x01, 0x02, 0x00, 0x01, 'A' } },
+        .{ .bytes = &.{ cmd_swo_control, dap_ok } },
+    };
+    var mock = wire.MockPacketTransport{ .mps = 512, .rx_steps = &steps };
+    var dap = CmsisDap.init(mock.transport(), .v2_bulk);
+    const swd = dap.swdWire();
+
+    try std.testing.expectEqual(@as(u32, 2_000_000), try swd.startSwo(2_000_000));
+    var out: [16]u8 = undefined;
+    const n = try swd.readSwo(&out, 50);
+    try std.testing.expectEqualSlices(u8, &.{ 0x01, 'A' }, out[0..n]);
+    swd.stopSwo();
 }

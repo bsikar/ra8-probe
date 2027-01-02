@@ -15,6 +15,8 @@ pub const cortex_m = @import("cortex_m.zig");
 pub const dual_core = @import("dual_core.zig");
 pub const health = @import("health.zig");
 pub const wake = @import("wake.zig");
+pub const fault = @import("fault.zig");
+pub const swo = @import("swo.zig");
 pub const mock_bus = @import("mock_bus.zig");
 
 pub const DebugPort = dp.DebugPort;
@@ -23,6 +25,11 @@ pub const Core = cortex_m.Core;
 pub const DualCoreSession = dual_core.DualCoreSession;
 pub const HealthReport = health.HealthReport;
 pub const WakeConfig = wake.WakeConfig;
+pub const ResetMode = types.ResetMode;
+pub const CoreFaultSnapshot = fault.CoreFaultSnapshot;
+pub const CoreSelect = fault.CoreSelect;
+pub const SwoConfig = swo.SwoConfig;
+pub const ItmDecoder = swo.ItmDecoder;
 
 test "swd facade exports end-to-end DP, MEM-AP, ROM scan, health, and wake stack" {
     var bus = mock_bus.MockSwdBus{};

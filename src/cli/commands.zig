@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const args = @import("args.zig");
+const fault_cmd = @import("fault_cmd.zig");
 const gdb_cmd = @import("gdb_cmd.zig");
 const image = @import("../image/root.zig");
 const json = @import("json.zig");
@@ -13,6 +14,7 @@ const memprobe_cmd = @import("memprobe.zig");
 const nv_cmd = @import("nv_cmd.zig");
 const rtt_cmd = @import("rtt_cmd.zig");
 const sess_mod = @import("session.zig");
+const swo_cmd = @import("swo_cmd.zig");
 const target = @import("../target.zig");
 
 pub const ExitCode = args.ExitCode;
@@ -63,6 +65,8 @@ pub fn run(
         .rtt => |o| rtt_cmd.run(alloc, o, sess, out, err_out),
         .boot => |o| nv_cmd.cmdBoot(alloc, o, sess, out, err_out),
         .gdb => |o| gdb_cmd.run(alloc, o, sess, out, err_out),
+        .fault_dump => |o| fault_cmd.run(o, sess, out, err_out),
+        .swo => |o| swo_cmd.run(alloc, o, sess, out, err_out),
     };
 }
 
@@ -152,7 +156,7 @@ fn cmdInfo(
         return .usage;
     } else null;
 
-    _ = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz }) catch |e| {
+    _ = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz, .core = opts.core }) catch |e| {
         return failSession(err_out, "info", e);
     };
     defer sess.disconnect();
@@ -171,13 +175,15 @@ fn cmdInfo(
             .dpidr = health.dpidr,
             .cpuid = health.cpuid,
             .dhcsr = health.dhcsr,
+            .core = health.core,
             .lockup = health.isLockedUp(),
             .halted = health.isHalted(),
             .pnr = health.pnrSlice(),
         }) catch return .err;
     } else {
-        out.print("target={s} vtref_mv={?d} dpidr=0x{X:0>8} cpuid=0x{X:0>8} lockup={} pnr={s}\n", .{
+        out.print("target={s} core={d} vtref_mv={?d} dpidr=0x{X:0>8} cpuid=0x{X:0>8} lockup={} pnr={s}\n", .{
             if (detected) |d| d.name else "unknown",
+            health.core,
             health.vtref_mv,
             health.dpidr,
             health.cpuid,
@@ -194,16 +200,32 @@ fn cmdReset(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) ExitCode {
-    _ = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz }) catch |e| {
+    _ = sess.connect(.{
+        .serial = opts.serial,
+        .speed_khz = opts.speed_khz,
+        .under_reset = opts.reset_mode == .connect_under_reset,
+        .core = opts.core,
+    }) catch |e| {
         return failSession(err_out, "reset", e);
     };
     defer sess.disconnect();
 
-    sess.reset(opts.halt) catch |e| return failSession(err_out, "reset", e);
-    if (opts.json) {
-        json.writeLine(out, json.ResetReceipt{ .status = "OK", .halted = opts.halt }) catch return .err;
+    if (opts.reset_mode == .connect_under_reset) {
+        if (!opts.halt) {
+            sess.resumeCore() catch |e| return failSession(err_out, "reset resume", e);
+        }
     } else {
-        out.print("reset complete (halted={})\n", .{opts.halt}) catch return .err;
+        sess.reset(opts.halt, opts.reset_mode) catch |e| return failSession(err_out, "reset", e);
+    }
+    if (opts.json) {
+        json.writeLine(out, json.ResetReceipt{
+            .status = "OK",
+            .halted = opts.halt,
+            .mode = opts.reset_mode.label(),
+            .core = opts.core,
+        }) catch return .err;
+    } else {
+        out.print("reset complete (mode={s} core={d} halted={})\n", .{ opts.reset_mode.label(), opts.core, opts.halt }) catch return .err;
     }
     return .ok;
 }
@@ -241,7 +263,11 @@ fn cmdWake(
     var attempt: u32 = 0;
     var connected = false;
     while (attempt < opts.attempts) : (attempt += 1) {
-        if (sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz, .under_reset = true })) |_| {
+        if (sess.connect(.{
+            .serial = opts.serial,
+            .speed_khz = opts.speed_khz,
+            .under_reset = opts.reset_mode == .connect_under_reset,
+        })) |_| {
             connected = true;
             break;
         } else |e| switch (e) {
@@ -255,6 +281,9 @@ fn cmdWake(
     }
     defer sess.disconnect();
 
+    if (opts.reset_mode != .connect_under_reset) {
+        sess.reset(true, opts.reset_mode) catch |e| return failSession(err_out, "wake reset", e);
+    }
     sess.halt() catch |e| return failSession(err_out, "wake halt", e);
     clearLowPowerIfRa8(sess, info) catch |e| return failSession(err_out, "wake lpscr", e);
     if (recovery) |rec| {

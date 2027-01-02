@@ -20,7 +20,7 @@ pub const rtt = @import("rtt/root.zig");
 pub const cli = @import("cli/root.zig");
 pub const live = @import("live/root.zig");
 
-pub const version = "0.1.3";
+pub const version = "0.1.4";
 
 pub const supported_devices = [_]target_model.device.DeviceId{
     .ra8d2,

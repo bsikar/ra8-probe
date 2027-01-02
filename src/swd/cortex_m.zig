@@ -135,6 +135,7 @@ pub const Core = struct {
     scs_base: u32 = tm.bus.core_scs_base,
     fpb_base: u32 = tm.bus.core_fpb_base,
     dwt_base: u32 = tm.bus.core_dwt_base,
+    itm_base: u32 = tm.bus.core_itm_base,
     poll_limit: u32 = 128,
 
     pub fn init(mem: MemAp) Core {
@@ -199,6 +200,46 @@ pub const Core = struct {
         try self.mem.write32(self.scs_base + 0xDFC, demcr & ~demcr_vc_corereset);
         try self.mem.write32(self.scs_base + 0xDF0, dhcsr_dbgkey);
         try self.mem.write32(self.scs_base + 0xD0C, aircr_vectkey | aircr_sysresetreq);
+    }
+
+    /// Execute reset according to `mode` (`sysresetreq`, `nsrst`, or
+    /// `connect_under_reset`), optionally leaving the core halted at reset vector.
+    pub fn resetWithMode(self: *Core, mode: types.ResetMode, halt_after: bool) SwdError!void {
+        switch (mode) {
+            .sysresetreq => {
+                if (halt_after) try self.resetHalt() else try self.resetRun();
+            },
+            .nsrst, .connect_under_reset => {
+                try self.resetHardwarePin(halt_after);
+            },
+        }
+    }
+
+    fn resetHardwarePin(self: *Core, halt_after: bool) SwdError!void {
+        const demcr_saved = self.mem.read32(self.scs_base + 0xDFC) catch 0;
+        if (halt_after) {
+            self.mem.write32(self.scs_base + 0xDF0, dhcsr_dbgkey | dhcsr_c_debugen | dhcsr_c_halt) catch {};
+            self.mem.write32(self.scs_base + 0xDFC, demcr_saved | demcr_vc_corereset) catch {};
+        } else {
+            self.mem.write32(self.scs_base + 0xDFC, demcr_saved & ~demcr_vc_corereset) catch {};
+            self.mem.write32(self.scs_base + 0xDF0, dhcsr_dbgkey) catch {};
+        }
+
+        try self.mem.dp.wire.setReset(true);
+        errdefer self.mem.dp.wire.setReset(false) catch {};
+        if (halt_after) {
+            // Re-arm VC_CORERESET while nSRST is held when DP stays responsive under reset.
+            self.mem.write32(self.scs_base + 0xDF0, dhcsr_dbgkey | dhcsr_c_debugen | dhcsr_c_halt) catch {};
+            self.mem.write32(self.scs_base + 0xDFC, demcr_saved | demcr_vc_corereset) catch {};
+        }
+        try self.mem.dp.wire.setReset(false);
+        self.mem.invalidateCache();
+        self.mem.dp.invalidateSelectCache();
+
+        if (halt_after) {
+            try self.waitForHaltedAfterReset();
+            self.mem.write32(self.scs_base + 0xDFC, demcr_saved & ~demcr_vc_corereset) catch {};
+        }
     }
 
     pub fn readReg(self: *Core, reg: CoreReg) SwdError!u32 {
@@ -466,4 +507,22 @@ test "Core D-Cache maintenance cleans/invalidates SRAM lines only when CCR.DC is
     try std.testing.expectEqual(@as(usize, 4), bus.writes_len);
     try std.testing.expectEqual(reg_dccmvac, bus.writes[3].addr);
     try std.testing.expectEqual(@as(u32, 0x3200_0000), bus.writes[3].val);
+}
+
+test "Core resetWithMode supports nsrst halt and run using wire setReset" {
+    var bus = mock_bus.MockSwdBus{};
+    bus.setAp(0, 0x8477_0001, 0);
+    var dp = dp_mod.DebugPort.init(bus.wire());
+    _ = try dp.connect(1_000_000, false);
+    var core = Core.init(MemAp.init(&dp, .{ .v1 = 0 }));
+
+    try core.resetWithMode(.nsrst, true);
+    try std.testing.expectEqual(@as(u32, 1), bus.reset_count);
+    try std.testing.expect(!bus.reset_asserted);
+    try std.testing.expect(try core.isHalted());
+    try std.testing.expectEqual(@as(u32, 0), bus.getApWord(0, reg_demcr) & demcr_vc_corereset);
+
+    try core.resetWithMode(.nsrst, false);
+    try std.testing.expectEqual(@as(u32, 2), bus.reset_count);
+    try std.testing.expect(!bus.reset_asserted);
 }

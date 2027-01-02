@@ -118,6 +118,10 @@ pub fn verifyReadOnly(
 }
 
 fn resolvePnrAddr(expected: ?target.DeviceId, cpuid: u32) ?u32 {
+    if (expected) |id| {
+        const exp_info = target.forDevice(id);
+        if (exp_info.matchesCpuid(cpuid)) return exp_info.pnr_addr;
+    }
     return switch (target.byCpuid(cpuid)) {
         .exact => |info| info.pnr_addr,
         .ambiguous => |ids| target.forDevice(ids[0]).pnr_addr,
@@ -125,13 +129,14 @@ fn resolvePnrAddr(expected: ?target.DeviceId, cpuid: u32) ?u32 {
     };
 }
 
-test "verifyReadOnly identifies RA8D2, RA8E1, and RA4T1 without writing DHCSR" {
+test "verifyReadOnly identifies RA8D2, RA8P1, RA8E1, and RA4T1 without writing DHCSR" {
     const cases = [_]struct {
         dev: target.DeviceId,
         cpuid: u32,
         pnr: []const u8,
     }{
         .{ .dev = .ra8d2, .cpuid = 0x411F_D231, .pnr = "R7KA8D2KFLCAC   " },
+        .{ .dev = .ra8p1, .cpuid = 0x411F_D231, .pnr = "R7KA8P1KFLCAC   " },
         .{ .dev = .ra8e1, .cpuid = 0x410F_D232, .pnr = "R7FA8E1AFDCFB   " },
         .{ .dev = .ra4t1, .cpuid = 0x410F_D214, .pnr = "R7FA4T1BB3CFM   " },
     };
@@ -176,4 +181,26 @@ test "verifyReadOnly rejects low VTref, bad DPIDR, lockup, and mismatched target
 
     bus.dpidr = 0x2BA0_1477;
     try std.testing.expectError(error.UnexpectedDpidr, verifyReadOnly(&dp, .{ .v1 = 0 }, .ra8e1));
+}
+
+test "verifyReadOnly identifies RA8D2 and RA8P1 via CPU1 CM33 MEM-AP using factory PNR" {
+    for ([_]struct { dev: target.DeviceId, pnr: []const u8 }{
+        .{ .dev = .ra8d2, .pnr = "R7KA8D2KFLCAC   " },
+        .{ .dev = .ra8p1, .pnr = "R7KA8P1KFLCAC   " },
+    }) |tc| {
+        var bus = mock_bus.MockSwdBus{ .vtref_mv = 3300 };
+        bus.setAp(2, 0x8477_0001, 0);
+        bus.putApWord(2, cortex_m.reg_cpuid, 0x410F_D214); // CPU1 CM33 r0p4
+        bus.putApWord(2, cortex_m.reg_dhcsr, 0x0000_0001);
+        bus.putBytes(target.forDevice(tc.dev).pnr_addr, tc.pnr);
+
+        var dp = DebugPort.init(bus.wire());
+        _ = try dp.connect(1_000_000, false);
+
+        const rep = try verifyReadOnly(&dp, .{ .v1 = 2 }, tc.dev);
+        try std.testing.expect(rep.isHealthy(tc.dev));
+        try std.testing.expectEqual(tc.dev, rep.identified.?.id);
+        try std.testing.expectEqual(@as(u32, 0x410F_D214), rep.cpuid);
+        try std.testing.expectEqual(@as(usize, 0), bus.writes_len);
+    }
 }

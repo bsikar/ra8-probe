@@ -8,6 +8,7 @@
 const std = @import("std");
 const rtt = @import("../rtt/root.zig");
 const safety = @import("../safety.zig");
+const swd = @import("../swd/root.zig");
 const target = @import("../target.zig");
 const transport = @import("../transport.zig");
 
@@ -32,6 +33,7 @@ pub const ConnectOpts = struct {
     serial: ?[]const u8 = null,
     speed_khz: u32 = 1000,
     under_reset: bool = false,
+    core: u8 = 0,
 };
 
 /// Read-only non-halting target health snapshot (`post_run_check.py --mode swd` parity).
@@ -40,6 +42,7 @@ pub const TargetHealth = struct {
     dpidr: u32 = 0,
     cpuid: u32 = 0,
     dhcsr: u32 = 0,
+    core: u8 = 0,
     pnr_buf: [16]u8 = @splat(0),
     pnr_len: u8 = 0,
 
@@ -106,6 +109,43 @@ pub const GdbServeRequest = struct {
     serial: []const u8 = "",
 };
 
+pub const FaultDumpResult = struct {
+    cores: [2]swd.fault.CoreFaultSnapshot = .{ .{}, .{} },
+    count: u8 = 0,
+
+    pub fn slice(self: *const FaultDumpResult) []const swd.fault.CoreFaultSnapshot {
+        return self.cores[0..self.count];
+    }
+};
+
+pub const SwoCaptureRequest = struct {
+    cpu_hz: u32,
+    baud_hz: u32 = 2_000_000,
+    port: ?u5 = 0,
+    uart_path: ?[]const u8 = null,
+    until_pattern: ?[]const u8 = null,
+    timeout_ms: u32 = 5_000,
+    raw: bool = false,
+};
+
+pub const SwoCaptureResult = struct {
+    status: []const u8,
+    baud_applied: u32 = 0,
+    acpr: u16 = 0,
+    raw_bytes: usize = 0,
+    packets: u64 = 0,
+    overflows: u64 = 0,
+    elapsed_ms: u64 = 0,
+    matched: bool = false,
+    timed_out: bool = false,
+    text: []u8,
+
+    pub fn deinit(self: *SwoCaptureResult, alloc: std.mem.Allocator) void {
+        alloc.free(self.text);
+        self.* = undefined;
+    }
+};
+
 /// High-level probe, target, ROM-boot, and host-file session interface.
 pub const ProbeSession = struct {
     ptr: *anyopaque,
@@ -122,7 +162,7 @@ pub const ProbeSession = struct {
         eraseRegion: *const fn (*anyopaque, target.DeviceId, EraseKind, ?u32, ?u32) SessionError!EraseReport,
         halt: *const fn (*anyopaque) SessionError!void,
         resumeCore: *const fn (*anyopaque) SessionError!void,
-        reset: *const fn (*anyopaque, bool) SessionError!void,
+        reset: *const fn (*anyopaque, bool, swd.types.ResetMode) SessionError!void,
         powerCycleBoard: *const fn (*anyopaque) SessionError!void,
         bootInfo: *const fn (*anyopaque, ?[]const u8) SessionError!BootInfo,
         bootDlm: *const fn (*anyopaque, ?[]const u8, BootDlmRequest) SessionError!BootInfo,
@@ -133,6 +173,8 @@ pub const ProbeSession = struct {
         sleepMs: *const fn (*anyopaque, u32) void,
         nowMs: *const fn (*anyopaque) u64,
         serveGdb: ?*const fn (*anyopaque, std.mem.Allocator, GdbServeRequest, *std.Io.Writer, *std.Io.Writer) SessionError!void = null,
+        faultDump: ?*const fn (*anyopaque, swd.fault.CoreSelect, bool) SessionError!FaultDumpResult = null,
+        captureSwo: ?*const fn (*anyopaque, std.mem.Allocator, SwoCaptureRequest, ?*std.Io.Writer) SessionError!SwoCaptureResult = null,
     };
 
     pub fn listProbes(self: ProbeSession, alloc: std.mem.Allocator) SessionError![]transport.ProbeInfo {
@@ -175,8 +217,21 @@ pub const ProbeSession = struct {
     pub fn resumeCore(self: ProbeSession) SessionError!void {
         return self.vtable.resumeCore(self.ptr);
     }
-    pub fn reset(self: ProbeSession, halt_after: bool) SessionError!void {
-        return self.vtable.reset(self.ptr, halt_after);
+    pub fn reset(self: ProbeSession, halt_after: bool, mode: swd.types.ResetMode) SessionError!void {
+        return self.vtable.reset(self.ptr, halt_after, mode);
+    }
+    pub fn faultDump(self: ProbeSession, sel: swd.fault.CoreSelect, resume_after: bool) SessionError!FaultDumpResult {
+        const func = self.vtable.faultDump orelse return error.Unsupported;
+        return func(self.ptr, sel, resume_after);
+    }
+    pub fn captureSwo(
+        self: ProbeSession,
+        alloc: std.mem.Allocator,
+        req: SwoCaptureRequest,
+        stream_out: ?*std.Io.Writer,
+    ) SessionError!SwoCaptureResult {
+        const func = self.vtable.captureSwo orelse return error.Unsupported;
+        return func(self.ptr, alloc, req, stream_out);
     }
     pub fn powerCycleBoard(self: ProbeSession) SessionError!void {
         return self.vtable.powerCycleBoard(self.ptr);

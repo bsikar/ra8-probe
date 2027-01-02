@@ -30,7 +30,11 @@ pub fn cmdFlash(
     };
     defer fenced.deinit(alloc);
 
-    _ = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz }) catch |e| {
+    _ = sess.connect(.{
+        .serial = opts.serial,
+        .speed_khz = opts.speed_khz,
+        .under_reset = opts.reset_mode == .connect_under_reset,
+    }) catch |e| {
         return cmds.failSession(err_out, "flash", e);
     };
     defer sess.disconnect();
@@ -54,7 +58,7 @@ pub fn cmdFlash(
         }
     }
     if (opts.reset or opts.run or opts.halt) {
-        sess.reset(opts.halt) catch |e| return cmds.failSession(err_out, "flash reset", e);
+        sess.reset(opts.halt, opts.reset_mode) catch |e| return cmds.failSession(err_out, "flash reset", e);
     }
     return emitFlashResult(opts, info, fenced, out);
 }
