@@ -53,6 +53,8 @@ pub const SwdTargetCore = struct {
             .lr => .lr,
             .pc => .pc,
             .xpsr => .xpsr,
+            .msp => .msp,
+            .special => .special,
         };
     }
 

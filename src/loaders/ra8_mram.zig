@@ -67,7 +67,7 @@ pub const mrcps_abufemp: u8 = 0x20;
 pub const mrcps_abuffull: u8 = 0x40;
 pub const mrcps_prgbsyc: u8 = 0x80;
 
-pub const spin_limit: u32 = 0x0001_0000;
+pub const spin_limit: u32 = 0x0010_0000;
 
 pub const flash_device = flm.FlashDevice{
     .dev_name = flm.makeDeviceName("Renesas RA8D2/RA8P1 Code MRAM 1MB"),

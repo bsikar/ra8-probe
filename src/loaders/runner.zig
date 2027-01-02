@@ -19,10 +19,16 @@ pub const CoreReg = enum(u8) {
     lr = 14,
     pc = 15,
     xpsr = 16,
+    msp = 17,
+    special = 20,
 };
 
 /// Thumb execution bit (bit 24) required in xPSR before resuming a Thumb target.
 pub const xpsr_thumb_bit: u32 = 0x0100_0000;
+
+/// Combined `DCRSR` reg 20 (`CONTROL|FAULTMASK|BASEPRI|PRIMASK`) value forcing
+/// privileged Thread mode on MSP (`CONTROL=0`) with maskable IRQs disabled (`PRIMASK=1`).
+pub const special_masked_msp: u32 = 0x0000_0001;
 
 /// Abstract target debug-core transport (zero direct OS I/O).
 pub const TargetCore = struct {
@@ -180,6 +186,8 @@ pub const Session = struct {
         const tramp = self.layout.code_addr + flm.TableOffset.trampoline;
         const target_pc = self.layout.code_addr + entry.offset();
 
+        try self.core.writeReg(.special, special_masked_msp);
+        try self.core.writeReg(.msp, self.layout.stack_top);
         try self.core.writeReg(.sp, self.layout.stack_top);
         try self.core.writeReg(.r9, self.layout.static_base);
         try self.core.writeReg(.r0, r0);
@@ -241,7 +249,7 @@ const MockCore = struct {
     sram: [4096]u8 = @splat(0),
     nv_base: u32,
     nv: [256]u8 = @splat(0xFF),
-    regs: [17]u32 = @splat(0),
+    regs: [21]u32 = @splat(0),
     halted: bool = true,
     halt_delay: u32 = 2,
     polls_left: u32 = 0,
@@ -330,12 +338,16 @@ test "runner uploads blob, sets Cortex-M registers, polls bkpt, and enforces bou
     @memcpy(fake_blob[0..4], &flm.trampoline_bytes);
 
     var mock = MockCore{ .sram_base = 0x2200_0000, .nv_base = 0x0200_0000 };
+    // Simulate dirty firmware state (unprivileged PSP mode, interrupts unmasked).
+    mock.regs[@backingInt(CoreReg.special)] = 0x0300_0000;
     var session = try Session.create(mock.interface(), profile, &fake_blob);
     try session.upload();
 
     try session.init(0x0200_0000, 250_000_000, .program);
+    try std.testing.expectEqual(@as(u32, special_masked_msp), mock.regs[@backingInt(CoreReg.special)]);
     try std.testing.expectEqual(@as(u32, xpsr_thumb_bit), mock.regs[@backingInt(CoreReg.xpsr)]);
     try std.testing.expectEqual(@as(u32, 0x2200_0001), mock.regs[@backingInt(CoreReg.lr)]);
+    try std.testing.expectEqual(session.layout.stack_top, mock.regs[@backingInt(CoreReg.msp)]);
     try std.testing.expectEqual(session.layout.stack_top, mock.regs[@backingInt(CoreReg.sp)]);
     try std.testing.expectEqual(@as(u32, 0), session.layout.stack_top % 8);
 

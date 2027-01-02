@@ -38,6 +38,8 @@ pub const dhcsr_s_lockup: u32 = 1 << 19;
 pub const aircr_vectkey: u32 = 0x05FA_0000;
 pub const aircr_sysresetreq: u32 = 1 << 2;
 pub const demcr_vc_corereset: u32 = 1 << 0;
+/// All `DEMCR` vector-catch enable bits (`VC_CORERESET`..`VC_HARDERR`, bits `[10:0]`).
+pub const demcr_vc_mask: u32 = 0x0000_07FF;
 pub const demcr_trcena: u32 = 1 << 24;
 pub const dcrsr_write: u32 = 1 << 16;
 
@@ -164,13 +166,24 @@ pub const Core = struct {
     }
 
     /// Arm `VC_CORERESET`, trigger `AIRCR.SYSRESETREQ`, and wait for halt at reset vector.
+    /// Gracefully retries transient SWD bus errors while `SYSRESETREQ` resets the SoC.
     pub fn resetHalt(self: *Core) SwdError!void {
         try self.mem.write32(self.scs_base + 0xDF0, dhcsr_dbgkey | dhcsr_c_debugen | dhcsr_c_halt);
         const demcr = try self.mem.read32(self.scs_base + 0xDFC);
         try self.mem.write32(self.scs_base + 0xDFC, demcr | demcr_vc_corereset);
-        try self.mem.write32(self.scs_base + 0xD0C, aircr_vectkey | aircr_sysresetreq);
-        try self.waitForHalted();
+        self.mem.write32(self.scs_base + 0xD0C, aircr_vectkey | aircr_sysresetreq) catch |err| {
+            if (!isTransientResetError(err)) return err;
+        };
+        try self.waitForHaltedAfterReset();
         try self.mem.write32(self.scs_base + 0xDFC, demcr & ~demcr_vc_corereset);
+    }
+
+    /// Clear all `DEMCR` vector-catch bits while preserving `TRCENA` and other debug enables.
+    pub fn clearVectorCatch(self: *Core) SwdError!void {
+        const demcr = try self.mem.read32(self.scs_base + 0xDFC);
+        if ((demcr & demcr_vc_mask) != 0) {
+            try self.mem.write32(self.scs_base + 0xDFC, demcr & ~demcr_vc_mask);
+        }
     }
 
     pub fn resetRun(self: *Core) SwdError!void {
@@ -236,9 +249,38 @@ pub const Core = struct {
         };
     }
 
+    fn isTransientResetError(err: SwdError) bool {
+        return switch (err) {
+            error.AckWait,
+            error.AckFault,
+            error.StickyError,
+            error.StickyOverrun,
+            error.ProtocolError,
+            error.Timeout,
+            => true,
+            else => false,
+        };
+    }
+
     fn waitForHalted(self: *Core) SwdError!void {
         for (0..self.poll_limit) |_| {
             if (try self.isHalted()) return;
+        }
+        return error.Timeout;
+    }
+
+    fn waitForHaltedAfterReset(self: *Core) SwdError!void {
+        self.mem.invalidateCache();
+        self.mem.dp.invalidateSelectCache();
+        for (0..self.poll_limit) |_| {
+            const dhcsr = self.readDhcsr() catch |err| {
+                if (!isTransientResetError(err)) return err;
+                self.mem.invalidateCache();
+                self.mem.dp.invalidateSelectCache();
+                self.mem.dp.clearStickyErrors() catch {};
+                continue;
+            };
+            if ((dhcsr & dhcsr_s_halt) != 0) return;
         }
         return error.Timeout;
     }
@@ -310,4 +352,27 @@ test "Core programs FPB v2 breakpoints, DWT watchpoints, and decodes TrustZone s
     try std.testing.expect(tz.currentSecure());
     try std.testing.expect(tz.secureInvasiveEnabled());
     try std.testing.expect(tz.nonSecureInvasiveEnabled());
+}
+
+test "Core resetHalt recovers from transient SWD WAIT/FAULT during SYSRESETREQ and clears vector catch" {
+    var bus = mock_bus.MockSwdBus{};
+    bus.setAp(0, 0x8477_0001, 0xE00F_F003);
+    // Pre-populate DEMCR with TRCENA + stray VC_HARDERR (bit 10) to verify preservation/clearing.
+    bus.putApWord(0, reg_demcr, demcr_trcena | (1 << 10));
+    var dp = dp_mod.DebugPort.init(bus.wire());
+    dp.max_wait_retries = 2;
+    _ = try dp.connect(1_000_000, false);
+    var core = Core.init(MemAp.init(&dp, .{ .v1 = 0 }));
+
+    // Inject both AckWait->Timeout (5 waits > max_wait_retries=2) and StickyError right after AIRCR write.
+    bus.post_reset_waits = 5;
+    bus.post_reset_faults = 1;
+    try core.resetHalt();
+    try std.testing.expect(try core.isHalted());
+    try std.testing.expect(bus.wroteAddr(reg_aircr));
+    try std.testing.expectEqual(@as(u32, 0), bus.getApWord(0, reg_demcr) & demcr_vc_corereset);
+
+    try core.clearVectorCatch();
+    try std.testing.expectEqual(@as(u32, 0), bus.getApWord(0, reg_demcr) & demcr_vc_mask);
+    try std.testing.expectEqual(demcr_trcena, bus.getApWord(0, reg_demcr) & demcr_trcena);
 }
