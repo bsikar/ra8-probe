@@ -205,11 +205,11 @@ test "FlashSession commits valid MRAM writes and refuses OTP/OFS/ARC/RO before h
             return 0;
         }
         fn writeReg(_: *anyopaque, _: u8, _: u16, _: u64) types.TargetError!void {}
-        fn readMem(_: *anyopaque, _: u32, buf: []u8) types.TargetError!void {
+        fn readMem(_: *anyopaque, _: u8, _: u32, buf: []u8) types.TargetError!void {
             @memset(buf, 0);
         }
-        fn writeMem(_: *anyopaque, _: u32, _: []const u8) types.TargetError!void {}
-        fn bp(_: *anyopaque, _: types.BreakpointKind, _: u32, _: u32) types.TargetError!void {}
+        fn writeMem(_: *anyopaque, _: u8, _: u32, _: []const u8) types.TargetError!void {}
+        fn bp(_: *anyopaque, _: u8, _: types.BreakpointKind, _: u32, _: u32) types.TargetError!void {}
         fn erase(ptr: *anyopaque, addr: u32, len: u32) types.TargetError!void {
             const s: *@This() = @ptrCast(@alignCast(ptr));
             s.erases += 1;

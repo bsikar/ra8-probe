@@ -5,6 +5,7 @@
 //! top-level command parser for `ra8_probe`.
 
 const std = @import("std");
+const config_area_cmd = @import("config_area_cmd.zig");
 const fault_cmd = @import("fault_cmd.zig");
 const gdb_cmd = @import("gdb_cmd.zig");
 const image = @import("../image/root.zig");
@@ -206,6 +207,21 @@ pub const BootOpts = struct {
     json: bool = false,
 };
 
+pub const ConfigAreaAction = enum { read, write };
+
+pub const ConfigAreaOpts = struct {
+    action: ConfigAreaAction = .read,
+    target: ?[]const u8 = null,
+    serial: ?[]const u8 = null,
+    speed_khz: u32 = 1000,
+    core: u8 = 0,
+    field: ?[]const u8 = null,
+    addr: ?u32 = null,
+    value: ?u32 = null,
+    policy: safety.Policy = .{},
+    json: bool = false,
+};
+
 pub const GdbOpts = struct {
     host: []const u8 = "127.0.0.1",
     port: u16 = 2331,
@@ -234,6 +250,7 @@ pub const Command = union(enum) {
     gdb: GdbOpts,
     fault_dump: FaultDumpOpts,
     swo: SwoOpts,
+    config_area: ConfigAreaOpts,
 };
 
 pub const usage_text =
@@ -255,6 +272,7 @@ pub const usage_text =
     \\  swo         TPIU/ITM SWO trace capture (--baud, --port, --uart, --stream)
     \\  boot        USB-CDC / SCI ROM bootloader (info, dlm, flash, erase)
     \\  gdb         Multi-core GDB RSP server (default 127.0.0.1:2331)
+    \\  config-area Inspect OFS0/1/2, BPS/PBPS, and IDAU boundaries (read-only default)
     \\  targets     List supported Renesas RA targets from ra8_target_model
     \\  --version   Print version and host OS
     \\  --help      Show this help text
@@ -285,7 +303,21 @@ pub fn parse(argv: []const []const u8) ParseError!Command {
     if (std.mem.eql(u8, cmd, "gdb")) return .{ .gdb = try gdb_cmd.parseGdb(rest) };
     if (std.mem.eql(u8, cmd, "fault-dump") or std.mem.eql(u8, cmd, "fault")) return .{ .fault_dump = try fault_cmd.parseFaultDump(rest) };
     if (std.mem.eql(u8, cmd, "swo")) return .{ .swo = try swo_cmd.parseSwo(rest) };
+    if (std.mem.eql(u8, cmd, "config-area")) return .{ .config_area = try config_area_cmd.parseConfigArea(rest) };
     return error.UnknownCommand;
+}
+
+/// True when `argv` requested JSON output (used to emit `ErrorReceipt` on parse errors).
+pub fn argvWantsJson(argv: []const []const u8) bool {
+    var saw_json = false;
+    var saw_text = false;
+    for (argv) |a| {
+        if (std.mem.eql(u8, a, "--json")) saw_json = true;
+        if (std.mem.eql(u8, a, "--text")) saw_text = true;
+    }
+    if (saw_json) return true;
+    if (argv.len > 0 and std.mem.eql(u8, argv[0], "memprobe") and !saw_text) return true;
+    return false;
 }
 
 pub fn applyPolicyFlag(policy: *safety.Policy, flag: []const u8) bool {

@@ -40,16 +40,17 @@ fn runRead32(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) ExitCode {
+    const sink = cmds.ErrSink{ .out = out, .err_out = err_out, .json = opts.json };
     _ = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz, .core = opts.core }) catch |e| {
-        return cmds.failSession(err_out, "memprobe read32", e);
+        return sink.failSession("memprobe read32", e);
     };
     defer sess.disconnect();
 
-    const vals = alloc.alloc(u32, words) catch return .err;
+    const vals = alloc.alloc(u32, words) catch return sink.fail(.err, "memprobe read32", "OutOfMemory");
     defer alloc.free(vals);
     for (vals, 0..) |*slot, i| {
         slot.* = sess.readU32(addr + @as(u32, @intCast(i)) * 4) catch |e| {
-            return cmds.failSession(err_out, "memprobe read32", e);
+            return sink.failSession("memprobe read32", e);
         };
     }
 
@@ -71,39 +72,36 @@ fn runWrite32(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) ExitCode {
+    const sink = cmds.ErrSink{ .out = out, .err_out = err_out, .json = opts.json };
     var raw: [4]u8 = undefined;
     std.mem.writeInt(u32, &raw, value, .little);
 
     // Enforce safety fence before touching SWD when target is specified.
     if (opts.target) |tname| {
         const info = target.byName(tname) orelse {
-            err_out.print("memprobe write32: unknown target '{s}'\n", .{tname}) catch {};
-            return .usage;
+            return sink.failFmt(.usage, "memprobe write32", "unknown target '{s}'", .{tname});
         };
         if (safety.checkWrite(info.id, addr, &raw, opts.policy)) |_| {} else |e| {
-            err_out.print("memprobe write32: safety fence refused ({s})\n", .{@errorName(e)}) catch {};
-            return .safety_refused;
+            return sink.failFmt(.safety_refused, "memprobe write32", "safety fence refused ({s})", .{@errorName(e)});
         }
     }
 
     _ = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz, .core = opts.core }) catch |e| {
-        return cmds.failSession(err_out, "memprobe write32", e);
+        return sink.failSession("memprobe write32", e);
     };
     defer sess.disconnect();
 
     if (opts.target == null) {
-        const health = sess.readInfo(null) catch |e| return cmds.failSession(err_out, "memprobe write32", e);
+        const health = sess.readInfo(null) catch |e| return sink.failSession("memprobe write32", e);
         const info = health.identifyTarget() orelse {
-            err_out.writeAll("memprobe write32: cannot identify target for safety fence; pass --target\n") catch {};
-            return .safety_refused;
+            return sink.fail(.safety_refused, "memprobe write32", "cannot identify target for safety fence; pass --target");
         };
         if (safety.checkWrite(info.id, addr, &raw, opts.policy)) |_| {} else |e| {
-            err_out.print("memprobe write32: safety fence refused ({s})\n", .{@errorName(e)}) catch {};
-            return .safety_refused;
+            return sink.failFmt(.safety_refused, "memprobe write32", "safety fence refused ({s})", .{@errorName(e)});
         }
     }
 
-    sess.writeMem(addr, &raw) catch |e| return cmds.failSession(err_out, "memprobe write32", e);
+    sess.writeMem(addr, &raw) catch |e| return sink.failSession("memprobe write32", e);
     if (opts.json) {
         json.writeLine(out, json.Mem32Receipt{ .status = "OK", .op = "write32", .addr = addr, .words = &.{value} }) catch return .err;
     } else {
@@ -120,35 +118,32 @@ fn runPoll(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) ExitCode {
+    const sink = cmds.ErrSink{ .out = out, .err_out = err_out, .json = opts.json };
     const info = target.byName(opts.target orelse {
-        err_out.writeAll("memprobe: --target/--board is required\n") catch {};
-        return .usage;
+        return sink.fail(.usage, "memprobe", "--target/--board is required");
     }) orelse {
-        err_out.print("memprobe: unknown target '{s}'\n", .{opts.target.?}) catch {};
-        return .usage;
+        return sink.failFmt(.usage, "memprobe", "unknown target '{s}'", .{opts.target.?});
     };
 
-    const raw_elf = sess.readHostFile(alloc, poll.elf) catch |e| return cmds.failSession(err_out, "memprobe", e);
+    const raw_elf = sess.readHostFile(alloc, poll.elf) catch |e| return sink.failSession("memprobe", e);
     defer alloc.free(raw_elf);
     var fenced = image.loadAndFence(alloc, raw_elf, .elf, null, info.id, opts.policy) catch |e| {
-        return cmds.failImageLoad(err_out, "memprobe", e);
+        return sink.failImageLoad("memprobe", e);
     };
     defer fenced.deinit(alloc);
 
     const primary = fenced.image.findSymbol(poll.symbol) orelse {
-        err_out.print("memprobe: symbol '{s}' not found in ELF\n", .{poll.symbol}) catch {};
-        return .err;
+        return sink.failFmt(.err, "memprobe", "symbol '{s}' not found in ELF", .{poll.symbol});
     };
     const fail_sym: ?image.Symbol = if (poll.failure_symbol) |name|
         fenced.image.findSymbol(name) orelse {
-            err_out.print("memprobe: failure symbol '{s}' not found in ELF\n", .{name}) catch {};
-            return .err;
+            return sink.failFmt(.err, "memprobe", "failure symbol '{s}' not found in ELF", .{name});
         }
     else
         null;
 
     const probe = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz, .core = opts.core }) catch |e| {
-        return cmds.failSession(err_out, "memprobe", e);
+        return sink.failSession("memprobe", e);
     };
     defer sess.disconnect();
 
@@ -160,28 +155,28 @@ fn runPoll(
     };
     if (poll.lease_hook) |hook| {
         sess.runLeaseHook(hook, .acquire, info.board_name, serial_str, poll.lease_token) catch |e| {
-            return cmds.failSession(err_out, "memprobe lease", e);
+            return sink.failSession("memprobe lease", e);
         };
         lease_held = true;
     }
 
-    const health = switch (cmds.verifyTargetIdentity(sess, info, err_out)) {
+    const health = switch (cmds.verifyTargetIdentity(sess, info, sink)) {
         .ok => |h| h,
         .exit => |code| return code,
     };
     if (!poll.no_flash) {
-        if (flashAndVerify(alloc, sess, info, fenced.image.segments, err_out)) |code| return code;
+        if (flashAndVerify(alloc, sess, info, fenced.image.segments, sink)) |code| return code;
     }
 
     const sample = observeCounters(sess, primary.addr, fail_sym, poll.seconds) catch |e| {
-        return cmds.failSession(err_out, "memprobe observe", e);
+        return sink.failSession("memprobe observe", e);
     };
-    return finishPoll(out, err_out, info, probe, health, fenced, poll, primary.addr, sample);
+    return finishPoll(out, sink, info, probe, health, fenced, poll, primary.addr, sample);
 }
 
 fn finishPoll(
     out: *std.Io.Writer,
-    err_out: *std.Io.Writer,
+    sink: cmds.ErrSink,
     info: target.TargetInfo,
     probe: @import("../transport.zig").ProbeInfo,
     health: sess_mod.TargetHealth,
@@ -191,13 +186,11 @@ fn finishPoll(
     sample: Sample,
 ) ExitCode {
     if (sample.delta < poll.min_advance) {
-        err_out.print("memprobe: counter delta {d} < min_advance {d}\n", .{ sample.delta, poll.min_advance }) catch {};
-        return .err;
+        return sink.failFmt(.err, "memprobe", "counter delta {d} < min_advance {d}", .{ sample.delta, poll.min_advance });
     }
     if (sample.fail_delta) |fd| {
         if (fd > poll.max_failure_advance) {
-            err_out.print("memprobe: failure counter delta {d} > max {d}\n", .{ fd, poll.max_failure_advance }) catch {};
-            return .err;
+            return sink.failFmt(.err, "memprobe", "failure counter delta {d} > max {d}", .{ fd, poll.max_failure_advance });
         }
     }
 
@@ -230,18 +223,17 @@ fn flashAndVerify(
     sess: sess_mod.ProbeSession,
     info: target.TargetInfo,
     segments: []const image.Segment,
-    err_out: *std.Io.Writer,
+    sink: cmds.ErrSink,
 ) ?ExitCode {
-    cmds.clearLowPowerIfRa8(sess, info) catch |e| return cmds.failSession(err_out, "memprobe lpscr", e);
-    if (cmds.programSegments(alloc, sess, info, segments, "memprobe flash", err_out)) |code| return code;
+    cmds.clearLowPowerIfRa8(sess, info) catch |e| return sink.failSession("memprobe lpscr", e);
+    if (cmds.programSegments(alloc, sess, info, segments, "memprobe flash", sink)) |code| return code;
     const mismatch = cmds.verifySegments(alloc, sess, segments) catch |e| {
-        return cmds.failSession(err_out, "memprobe verify", e);
+        return sink.failSession("memprobe verify", e);
     };
     if (mismatch) |m| {
-        err_out.print("memprobe: verify mismatch at 0x{X:0>8} (expected 0x{X:0>2}, got 0x{X:0>2})\n", .{
+        return sink.failFmt(.verify_failed, "memprobe", "verify mismatch at 0x{X:0>8} (expected 0x{X:0>2}, got 0x{X:0>2})", .{
             m.addr, m.expected, m.actual,
-        }) catch {};
-        return .verify_failed;
+        });
     }
     return null;
 }

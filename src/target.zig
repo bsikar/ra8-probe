@@ -167,7 +167,7 @@ pub const ra8d2 = TargetInfo{
 pub const ra8p1 = TargetInfo{
     .id = .ra8p1,
     .name = DeviceId.ra8p1.name(),
-    .board_name = "ra8p1",
+    .board_name = "ek-ra8p1",
     .part_number = "R7KA8P1KFLCAC",
     .part_prefix = "R7KA8P1",
     .jlink_name = "R7KA8P1KF_CPU0",
@@ -345,8 +345,12 @@ test "target lookups resolve by name, board, part, CPUID, and PNR safely" {
     try std.testing.expectEqual(DeviceId.ra8d2, byName("RA8D2").?.id);
     try std.testing.expectEqual(DeviceId.ra8d2, byName("ek-ra8d2").?.id);
     try std.testing.expectEqual(DeviceId.ra8d2, byName("R7KA8D2KFLCAC").?.id);
+    try std.testing.expectEqual(DeviceId.ra8p1, byName("ra8p1").?.id);
+    try std.testing.expectEqual(DeviceId.ra8p1, byName("ek-ra8p1").?.id);
+    try std.testing.expectEqual(DeviceId.ra8p1, byName("EK-RA8P1").?.id);
     try std.testing.expectEqual(DeviceId.ra8p1, byName("R7KA8P1KFLCAC").?.id);
     try std.testing.expectEqual(DeviceId.ra8e1, byName("fpb-ra8e1").?.id);
+    try std.testing.expectEqual(DeviceId.ra4t1, byName("fpb-ra4t1").?.id);
     try std.testing.expectEqual(DeviceId.ra4t1, byName("R7FA4T1BB").?.id);
     try std.testing.expect(byName("unknown") == null);
 

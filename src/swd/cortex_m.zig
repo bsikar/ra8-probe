@@ -19,6 +19,7 @@ pub const SwdError = types.SwdError;
 pub const reg_cpuid: u32 = tm.bus.core_scb_base + 0x00;
 pub const reg_aircr: u32 = tm.bus.core_scb_base + 0x0C;
 pub const reg_ccr: u32 = tm.bus.core_scb_base + 0x14;
+pub const reg_dfsr: u32 = tm.bus.core_scb_base + 0x30;
 pub const reg_ctr: u32 = tm.bus.core_scb_base + 0x7C;
 pub const reg_dhcsr: u32 = tm.bus.core_dcb_base + 0x00;
 pub const reg_dcrsr: u32 = tm.bus.core_dcb_base + 0x04;
@@ -51,6 +52,13 @@ pub const demcr_vc_mask: u32 = 0x0000_07FF;
 pub const demcr_trcena: u32 = 1 << 24;
 pub const dcrsr_write: u32 = 1 << 16;
 
+pub const dfsr_halted: u32 = 1 << 0;
+pub const dfsr_bkpt: u32 = 1 << 1;
+pub const dfsr_dwttrap: u32 = 1 << 2;
+pub const dfsr_vcatch: u32 = 1 << 3;
+pub const dfsr_external: u32 = 1 << 4;
+pub const dwt_func_matched: u32 = 1 << 24;
+
 /// `DCRSR.REGSEL` selectors for Armv8-M core and single-precision VFP registers.
 pub const CoreReg = enum(u7) {
     r0 = 0,
@@ -77,7 +85,14 @@ pub const CoreReg = enum(u7) {
     psp_ns = 25,
     msp_s = 26,
     psp_s = 27,
+    msplim_s = 28,
+    psplim_s = 29,
+    msplim_ns = 30,
+    psplim_ns = 31,
     fpscr = 33,
+    special_s = 34,
+    special_ns = 35,
+    vpr = 36,
     s0 = 64,
     s1 = 65,
     s2 = 66,
@@ -148,6 +163,14 @@ pub const Core = struct {
 
     pub fn readDhcsr(self: *Core) SwdError!u32 {
         return self.mem.read32(self.scs_base + 0xDF0);
+    }
+
+    pub fn readDfsr(self: *Core) SwdError!u32 {
+        return self.mem.read32(self.scs_base + 0xD30);
+    }
+
+    pub fn clearDfsr(self: *Core, bits: u32) SwdError!void {
+        if (bits != 0) try self.mem.write32(self.scs_base + 0xD30, bits);
     }
 
     pub fn isHalted(self: *Core) SwdError!bool {
@@ -289,6 +312,10 @@ pub const Core = struct {
 
     pub fn clearWatchpoint(self: *Core, slot: u8) SwdError!void {
         try self.mem.write32(self.dwt_base + 0x28 + @as(u32, slot) * 0x10, 0);
+    }
+
+    pub fn readWatchpointFunction(self: *Core, slot: u8) SwdError!u32 {
+        return self.mem.read32(self.dwt_base + 0x28 + @as(u32, slot) * 0x10);
     }
 
     pub fn readTrustZoneStatus(self: *Core) SwdError!TrustZoneStatus {

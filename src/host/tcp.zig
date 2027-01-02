@@ -25,6 +25,7 @@ pub const TcpError = error{
     ReadFailed,
     WriteFailed,
     EndOfStream,
+    Timeout,
 };
 
 /// Accepted or connected host TCP stream wrapping `std.Io.net.Stream`.
@@ -35,6 +36,23 @@ pub const TcpStream = struct {
     pub fn read(self: *TcpStream, buf: []u8) TcpError!usize {
         var iov = [1][]u8{buf};
         const res = self.inner.readWithControl(self.io, &iov, &.{}) catch return error.ReadFailed;
+        if (res.data_len == 0) return error.EndOfStream;
+        return res.data_len;
+    }
+
+    pub fn readTimeout(self: *TcpStream, buf: []u8, timeout_ms: u32) TcpError!usize {
+        var iov = [1][]u8{buf};
+        const op_res = self.io.operateTimeout(
+            .{ .net_read = .{
+                .socket_handle = self.inner.socket.handle,
+                .data = &iov,
+            } },
+            .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } },
+        ) catch |err| switch (err) {
+            error.Timeout => return error.Timeout,
+            else => return error.ReadFailed,
+        };
+        const res = op_res.net_read catch return error.ReadFailed;
         if (res.data_len == 0) return error.EndOfStream;
         return res.data_len;
     }
@@ -137,4 +155,53 @@ test "TcpListener accepts loopback client and exchanges GDB RSP frames" {
     thread.join();
     if (client.err) |e| return e;
     try std.testing.expectEqualStrings("+$T05thread:1;#8a", client.reply_buf[0..client.reply_len]);
+}
+
+test "TcpStream.readTimeout returns Timeout when idle and reads bytes when available" {
+    const io = std.testing.io;
+    var listener = try TcpListener.listen(io, .{ .host = default_host, .port = 0 });
+    defer listener.deinit();
+    const port = listener.boundPort();
+
+    const Client = struct {
+        io: std.Io,
+        port: u16,
+        err: ?TcpError = null,
+
+        fn run(self: *@This()) void {
+            var conn = connectLoopback(self.io, self.port) catch |e| {
+                self.err = e;
+                return;
+            };
+            defer conn.close();
+            std.Io.sleep(self.io, .fromMilliseconds(40), .awake) catch {};
+            conn.writeAll(&.{0x03}) catch |e| {
+                self.err = e;
+                return;
+            };
+        }
+    };
+
+    var client = Client{ .io = io, .port = port };
+    const thread = try std.Thread.spawn(.{}, Client.run, .{&client});
+
+    var peer = try listener.accept();
+    defer peer.close();
+    var buf: [16]u8 = undefined;
+    try std.testing.expectError(error.Timeout, peer.readTimeout(&buf, 5));
+
+    var got: usize = 0;
+    for (0..40) |_| {
+        if (peer.readTimeout(&buf, 20)) |n| {
+            got = n;
+            break;
+        } else |e| switch (e) {
+            error.Timeout => continue,
+            else => return e,
+        }
+    }
+    thread.join();
+    if (client.err) |e| return e;
+    try std.testing.expectEqual(@as(usize, 1), got);
+    try std.testing.expectEqual(@as(u8, 0x03), buf[0]);
 }

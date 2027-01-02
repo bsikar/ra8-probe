@@ -229,6 +229,53 @@ pub const TargetEntry = struct {
     sram_size: u32,
 };
 
+pub const ConfigAreaIdau = struct {
+    ns_alias_offset: ?u32 = null,
+    code_base: u32,
+    code_size: u32,
+    sram_base: u32,
+    sram_size: u32,
+    sau_ctrl: ?u32 = null,
+    sau_enabled: ?bool = null,
+    sau_allns: ?bool = null,
+    sau_regions: ?u8 = null,
+    current_secure: ?bool = null,
+};
+
+pub const ConfigAreaReceipt = struct {
+    status: []const u8,
+    target: []const u8,
+    board: []const u8,
+    read_only: bool = true,
+    ofs0_addr: u32,
+    ofs0: u32,
+    ofs1_addr: u32,
+    ofs1: u32,
+    ofs2_addr: ?u32 = null,
+    ofs2: ?u32 = null,
+    bps0_addr: u32,
+    bps0: u32,
+    pbps0_addr: u32,
+    pbps0: u32,
+    iwdt_autostart: bool,
+    wdt_autostart: bool,
+    hoco_autostart: bool,
+    bps_locked_blocks: u32,
+    pbps_locked_blocks: u32,
+    all_erased: bool,
+    idau: ConfigAreaIdau,
+};
+
+pub const ConfigAreaWriteReceipt = struct {
+    status: []const u8,
+    target: []const u8,
+    board: []const u8,
+    field: []const u8,
+    addr: u32,
+    value: u32,
+    permanent_otp: bool,
+};
+
 pub const ErrorReceipt = struct {
     status: []const u8 = "ERROR",
     code: u8,
