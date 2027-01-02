@@ -4,7 +4,7 @@
 //! Core GDB Remote Serial Protocol (RSP) command dispatcher over
 //! `types.DebugTarget` (`g`/`G`, `p`/`P`, `m`/`M`, `X`, `c`/`s`/`vCont`,
 //! `Z0..Z4`/`z0..z4`, `?`, `k`, `D`, `qSupported`, `qAttached`, `qXfer`,
-//! `vFlash*`, `qRcmd`).
+//! `vFlash*`, `qRcmd`), including async halt polling and ARM semihosting.
 
 const std = @import("std");
 const safety = @import("../safety.zig");
@@ -12,6 +12,7 @@ const memory_map = @import("memory_map.zig");
 const mock = @import("mock.zig");
 const monitor = @import("monitor.zig");
 const packet = @import("packet.zig");
+const semihosting = @import("semihosting.zig");
 const target_xml = @import("target_xml.zig");
 const threads = @import("threads.zig");
 const types = @import("types.zig");
@@ -37,6 +38,8 @@ pub const Dispatcher = struct {
     flash: vflash.FlashSession,
     last_stop: types.StopReason = .{ .sig = types.signal.trap, .thread_id = 1 },
     no_ack_mode: bool = false,
+    running_cores: u2 = 0,
+    semihosting_enabled: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, debug_target: types.DebugTarget, policy: safety.Policy) Dispatcher {
         const dev = debug_target.deviceId();
@@ -51,8 +54,47 @@ pub const Dispatcher = struct {
         self.flash.deinit();
     }
 
+    pub fn isRunning(self: *const Dispatcher) bool {
+        return self.running_cores != 0;
+    }
+
+    /// Poll running core(s) for asynchronous hardware breakpoint, watchpoint,
+    /// `BKPT`, semihosting, or fault stops. Returns a formatted `T05...` stop
+    /// reply when a core halts, or `null` if still running.
+    pub fn pollStop(self: *Dispatcher, sink: monitor.OutputSink, out: []u8) ?[]const u8 {
+        if (self.running_cores == 0) return null;
+        var core: u8 = 0;
+        while (core < self.thread_state.core_count) : (core += 1) {
+            const bit: u2 = @as(u2, 1) << @intCast(core);
+            if ((self.running_cores & bit) == 0) continue;
+            const stop = self.debug_target.pollStop(core) orelse continue;
+
+            if (self.semihosting_enabled) {
+                switch (semihosting.tryHandle(self.debug_target, core, sink)) {
+                    .resumed => continue,
+                    .exited => {
+                        self.running_cores = 0;
+                        self.last_stop = .{ .sig = types.signal.trap, .thread_id = core + 1 };
+                        self.thread_state.stop_thread = core + 1;
+                        self.thread_state.general_thread = core + 1;
+                        return self.last_stop.formatReply(out) catch copyOut(out, "S05");
+                    },
+                    .not_semihosting => {},
+                }
+            }
+
+            self.running_cores = 0;
+            self.last_stop = stop;
+            self.thread_state.stop_thread = stop.thread_id;
+            self.thread_state.general_thread = stop.thread_id;
+            return stop.formatReply(out) catch copyOut(out, "S05");
+        }
+        return null;
+    }
+
     /// Handle an out-of-band `0x03` Ctrl-C interrupt by halting the active core.
     pub fn handleInterrupt(self: *Dispatcher, out: []u8) []const u8 {
+        self.running_cores = 0;
         const core = self.thread_state.activeCoreIndex();
         self.debug_target.halt(core) catch {};
         self.last_stop = .{ .sig = types.signal.int, .thread_id = core + 1 };
@@ -72,23 +114,25 @@ pub const Dispatcher = struct {
             'm' => .{ .reply = self.handleReadMem(payload[1..], out) },
             'M' => .{ .reply = self.handleWriteMem(payload[1..], out) },
             'X' => .{ .reply = self.handleWriteMemBin(payload[1..], out) },
-            'c' => self.handleExec(.cont, payload[1..], out),
-            's' => self.handleExec(.step, payload[1..], out),
+            'c' => self.handleExec(.cont, payload[1..], sink, out),
+            's' => self.handleExec(.step, payload[1..], sink, out),
             'Z' => .{ .reply = self.handleBreakpoint(true, payload[1..], out) },
             'z' => .{ .reply = self.handleBreakpoint(false, payload[1..], out) },
             'H' => .{ .reply = self.handleSelectThread(payload[1..], out) },
             'T' => .{ .reply = copyOut(out, if (self.thread_state.isAliveStr(payload[1..])) "OK" else "E01") },
             'D' => blk: {
+                self.running_cores = 0;
                 self.debug_target.detach();
                 break :blk .{ .reply = copyOut(out, "OK"), .close_session = true };
             },
             'k' => blk: {
+                self.running_cores = 0;
                 self.debug_target.kill();
                 break :blk .{ .reply = "", .close_session = true, .no_reply = true };
             },
             'q' => .{ .reply = self.handleQuery(payload, sink, out) },
             'Q' => .{ .reply = self.handleSetQuery(payload, out) },
-            'v' => self.handleVCommand(payload, out),
+            'v' => self.handleVCommand(payload, sink, out),
             else => .{ .reply = "" },
         };
     }
@@ -150,7 +194,8 @@ pub const Dispatcher = struct {
         const len = packet.parseHexUsize(arg[comma + 1 ..]) catch return copyOut(out, "E16");
         if (len * 2 > out.len or len > packet.max_packet_size / 2) return copyOut(out, "E16");
         var raw: [packet.max_packet_size / 2]u8 = undefined;
-        self.debug_target.readMem(addr, raw[0..len]) catch return copyOut(out, "E0E");
+        const core = self.thread_state.activeCoreIndex();
+        self.debug_target.readMem(core, addr, raw[0..len]) catch return copyOut(out, "E0E");
         return packet.encodeHex(raw[0..len], out) catch copyOut(out, "E01");
     }
 
@@ -163,7 +208,8 @@ pub const Dispatcher = struct {
         var raw: [packet.max_packet_size / 2]u8 = undefined;
         const data = packet.decodeHex(arg[colon + 1 ..], raw[0..len]) catch return copyOut(out, "E16");
         if (data.len != len) return copyOut(out, "E16");
-        self.debug_target.writeMem(addr, data) catch return copyOut(out, "E0E");
+        const core = self.thread_state.activeCoreIndex();
+        self.debug_target.writeMem(core, addr, data) catch return copyOut(out, "E0E");
         return copyOut(out, "OK");
     }
 
@@ -177,39 +223,40 @@ pub const Dispatcher = struct {
         var raw: [packet.max_packet_size]u8 = undefined;
         const data = packet.decodeBinary(arg[colon + 1 ..], raw[0..len]) catch return copyOut(out, "E16");
         if (data.len != len) return copyOut(out, "E16");
-        self.debug_target.writeMem(addr, data) catch return copyOut(out, "E0E");
+        const core = self.thread_state.activeCoreIndex();
+        self.debug_target.writeMem(core, addr, data) catch return copyOut(out, "E0E");
         return copyOut(out, "OK");
     }
 
-    fn handleExec(self: *Dispatcher, kind: threads.VContKind, arg: []const u8, out: []u8) DispatchResult {
+    fn handleExec(self: *Dispatcher, kind: threads.VContKind, arg: []const u8, sink: monitor.OutputSink, out: []u8) DispatchResult {
         const core = self.thread_state.continueCoreIndex();
         if (arg.len > 0) {
             const pc = packet.parseHexU32(arg) catch return .{ .reply = copyOut(out, "E16") };
             self.debug_target.writeReg(core, types.reg.pc, pc) catch return .{ .reply = copyOut(out, "E01") };
         }
-        return self.execCore(kind, core, out);
+        return self.execCore(kind, core, sink, out);
     }
 
-    fn execCore(self: *Dispatcher, kind: threads.VContKind, core: u8, out: []u8) DispatchResult {
+    fn execCore(self: *Dispatcher, kind: threads.VContKind, core: u8, sink: monitor.OutputSink, out: []u8) DispatchResult {
         const tid = core + 1;
         switch (kind) {
             .step => {
+                self.running_cores = 0;
                 const stop = self.debug_target.step(core) catch return .{ .reply = copyOut(out, "E01") };
                 self.last_stop = stop;
                 self.thread_state.stop_thread = stop.thread_id;
                 return .{ .reply = stop.formatReply(out) catch copyOut(out, "S05") };
             },
             .stop => {
+                self.running_cores = 0;
                 self.debug_target.halt(core) catch return .{ .reply = copyOut(out, "E01") };
                 self.last_stop = .{ .sig = types.signal.int, .thread_id = tid };
                 return .{ .reply = self.last_stop.formatReply(out) catch copyOut(out, "S02") };
             },
             .cont => {
                 self.debug_target.resumeCore(core) catch return .{ .reply = copyOut(out, "E01") };
-                if (self.debug_target.isHalted(core)) {
-                    self.last_stop = .{ .sig = types.signal.trap, .thread_id = tid };
-                    return .{ .reply = self.last_stop.formatReply(out) catch copyOut(out, "S05") };
-                }
+                self.running_cores |= (@as(u2, 1) << @intCast(core));
+                if (self.pollStop(sink, out)) |reply| return .{ .reply = reply };
                 return .{ .no_reply = true };
             },
         }
@@ -224,10 +271,11 @@ pub const Dispatcher = struct {
         const addr = packet.parseHexU32(arg[c1 + 1 .. c2]) catch return copyOut(out, "E16");
         const len_end = std.mem.indexOfScalarPos(u8, arg, c2 + 1, ';') orelse arg.len;
         const len = packet.parseHexU32(arg[c2 + 1 .. len_end]) catch return copyOut(out, "E16");
+        const core = self.thread_state.activeCoreIndex();
         const res = if (insert)
-            self.debug_target.setBreakpoint(kind, addr, len)
+            self.debug_target.setBreakpoint(core, kind, addr, len)
         else
-            self.debug_target.removeBreakpoint(kind, addr, len);
+            self.debug_target.removeBreakpoint(core, kind, addr, len);
         res catch |err| return copyOut(out, if (err == error.BreakpointLimit) "E0C" else "E01");
         return copyOut(out, "OK");
     }
@@ -255,7 +303,12 @@ pub const Dispatcher = struct {
             return self.thread_state.formatExtraInfo(tid_str, self.debug_target.isHalted(@intCast(tid - 1)), out) catch copyOut(out, "E16");
         }
         if (std.mem.startsWith(u8, payload, "qRcmd,")) {
-            return monitor.execute(payload["qRcmd,".len..], self.debug_target, self.thread_state.activeCoreIndex(), sink, out);
+            const ctx = monitor.Context{
+                .debug_target = self.debug_target,
+                .thread_state = &self.thread_state,
+                .semihosting_enabled = &self.semihosting_enabled,
+            };
+            return monitor.execute(payload["qRcmd,".len..], ctx, sink, out);
         }
         if (std.mem.startsWith(u8, payload, "qXfer:features:read:")) {
             const profile = target_xml.CoreProfile.forDeviceCore(self.debug_target.deviceId(), self.thread_state.activeCoreIndex());
@@ -275,14 +328,14 @@ pub const Dispatcher = struct {
         return "";
     }
 
-    fn handleVCommand(self: *Dispatcher, payload: []const u8, out: []u8) DispatchResult {
+    fn handleVCommand(self: *Dispatcher, payload: []const u8, sink: monitor.OutputSink, out: []u8) DispatchResult {
         if (std.mem.eql(u8, payload, "vCont?")) return .{ .reply = copyOut(out, "vCont;c;C;s;S;t") };
         if (std.mem.startsWith(u8, payload, "vCont;")) {
             var actions: [threads.max_vcont_actions]threads.VContAction = undefined;
             const parsed = threads.parseVCont(payload["vCont;".len..], &actions) catch return .{ .reply = copyOut(out, "E16") };
             const tid = parsed[0].thread_id orelse self.thread_state.general_thread;
             if (!self.thread_state.isValidThread(tid)) return .{ .reply = copyOut(out, "E16") };
-            return self.execCore(parsed[0].kind, tid - 1, out);
+            return self.execCore(parsed[0].kind, tid - 1, sink, out);
         }
         if (std.mem.startsWith(u8, payload, "vFlashErase:")) {
             const arg = payload["vFlashErase:".len..];
@@ -378,7 +431,9 @@ test "Dispatcher runs full dual-core GDB session: attach, XML, vFlash+OTP fence,
     try std.testing.expectEqualStrings("OK", disp.handlePacket(rcmd, cap.sink(), &out).reply);
     try std.testing.expectEqualStrings("Target reset and halted\n", cap.buf[0..cap.len]);
     try std.testing.expect(disp.handlePacket("c", cap.sink(), &out).no_reply);
+    try std.testing.expect(disp.isRunning());
     try std.testing.expectEqualStrings("T02thread:2;", disp.handleInterrupt(&out));
+    try std.testing.expect(!disp.isRunning());
     const det = disp.handlePacket("D", cap.sink(), &out);
     try std.testing.expectEqualStrings("OK", det.reply);
     try std.testing.expect(det.close_session);

@@ -46,13 +46,13 @@ pub fn run(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) ExitCode {
+    const sink = cmds.ErrSink{ .out = out, .err_out = err_out, .json = opts.json };
     const hint = if (opts.target) |t| target.byName(t) orelse {
-        err_out.print("fault-dump: unknown target '{s}'\n", .{t}) catch {};
-        return .usage;
+        return sink.failFmt(.usage, "fault-dump", "unknown target '{s}'", .{t});
     } else null;
 
     _ = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz }) catch |e| {
-        return cmds.failSession(err_out, "fault-dump", e);
+        return sink.failSession("fault-dump", e);
     };
     defer sess.disconnect();
 
@@ -65,7 +65,7 @@ pub fn run(
         null;
 
     const dump = sess.faultDump(opts.core, opts.resume_after) catch |e| {
-        return cmds.failSession(err_out, "fault-dump", e);
+        return sink.failSession("fault-dump", e);
     };
 
     if (opts.json) {

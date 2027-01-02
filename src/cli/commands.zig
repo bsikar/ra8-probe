@@ -2,10 +2,12 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Core CLI command dispatcher (`list`, `info`, `reset`, `wake`, `targets`,
-//! `--version`, `--help`) and shared target-identity/verification helpers.
+//! `config-area`, `--version`, `--help`) and shared target-identity,
+//! verification, and `--json` `ErrorReceipt` helpers.
 
 const std = @import("std");
 const args = @import("args.zig");
+const config_area_cmd = @import("config_area_cmd.zig");
 const fault_cmd = @import("fault_cmd.zig");
 const gdb_cmd = @import("gdb_cmd.zig");
 const image = @import("../image/root.zig");
@@ -30,6 +32,59 @@ pub const HealthOrExit = union(enum) {
     exit: ExitCode,
 };
 
+/// Unified error reporter writing human text to `err_out` and, when `json` is
+/// enabled, a structured `json.ErrorReceipt` line to `out`.
+pub const ErrSink = struct {
+    out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
+    json: bool,
+
+    pub fn fail(self: ErrSink, code: ExitCode, ctx: []const u8, reason: []const u8) ExitCode {
+        self.err_out.print("{s}: {s}\n", .{ ctx, reason }) catch {};
+        if (self.json) {
+            var buf: [256]u8 = undefined;
+            const full = std.fmt.bufPrint(&buf, "{s}: {s}", .{ ctx, reason }) catch reason;
+            json.writeLine(self.out, json.ErrorReceipt{ .code = code.code(), .reason = full }) catch {};
+        }
+        return code;
+    }
+
+    pub fn failFmt(
+        self: ErrSink,
+        code: ExitCode,
+        ctx: []const u8,
+        comptime fmt: []const u8,
+        fmt_args: anytype,
+    ) ExitCode {
+        var msg_buf: [256]u8 = undefined;
+        const reason = std.fmt.bufPrint(&msg_buf, fmt, fmt_args) catch "error";
+        return self.fail(code, ctx, reason);
+    }
+
+    pub fn failSession(self: ErrSink, ctx: []const u8, err: sess_mod.SessionError) ExitCode {
+        const code: ExitCode = switch (err) {
+            error.ProbeNotFound, error.AmbiguousProbe, error.DuplicateSerial => .probe_not_found,
+            error.Timeout => .timeout,
+            else => .err,
+        };
+        return self.fail(code, ctx, @errorName(err));
+    }
+
+    pub fn failImageLoad(self: ErrSink, ctx: []const u8, err: anyerror) ExitCode {
+        const code: ExitCode = switch (err) {
+            error.OptionMemoryProtected,
+            error.PermanentOtpProtected,
+            error.MonotonicArcProtected,
+            error.ReadOnlyFactoryRegion,
+            error.DlmTransitionProtected,
+            => .safety_refused,
+            error.MissingBaseAddress => .usage,
+            else => .err,
+        };
+        return self.fail(code, ctx, @errorName(err));
+    }
+};
+
 /// Execute a CLI invocation against `sess` and return its deterministic exit code.
 pub fn run(
     alloc: std.mem.Allocator,
@@ -41,8 +96,8 @@ pub fn run(
     err_out: *std.Io.Writer,
 ) ExitCode {
     const cmd = args.parse(argv) catch |e| {
-        err_out.print("ra8_probe: argument error ({s}); run `ra8_probe --help`\n", .{@errorName(e)}) catch {};
-        return .usage;
+        const sink = ErrSink{ .out = out, .err_out = err_out, .json = args.argvWantsJson(argv) };
+        return sink.failFmt(.usage, "ra8_probe", "argument error ({s}); run `ra8_probe --help`", .{@errorName(e)});
     };
     return switch (cmd) {
         .help => blk: {
@@ -67,6 +122,7 @@ pub fn run(
         .gdb => |o| gdb_cmd.run(alloc, o, sess, out, err_out),
         .fault_dump => |o| fault_cmd.run(o, sess, out, err_out),
         .swo => |o| swo_cmd.run(alloc, o, sess, out, err_out),
+        .config_area => |o| config_area_cmd.run(o, sess, out, err_out),
     };
 }
 
@@ -104,18 +160,19 @@ fn cmdList(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) ExitCode {
-    const probes = sess.listProbes(alloc) catch |e| return failSession(err_out, "list", e);
+    const sink = ErrSink{ .out = out, .err_out = err_out, .json = opts.json };
+    const probes = sess.listProbes(alloc) catch |e| return sink.failSession("list", e);
     defer alloc.free(probes);
-    sess_mod.checkDuplicateSerials(probes) catch |e| return failSession(err_out, "list", e);
+    sess_mod.checkDuplicateSerials(probes) catch |e| return sink.failSession("list", e);
 
     if (opts.json) {
-        const entries = alloc.alloc(json.ProbeEntry, probes.len) catch return .err;
+        const entries = alloc.alloc(json.ProbeEntry, probes.len) catch return sink.fail(.err, "list", "OutOfMemory");
         defer alloc.free(entries);
-        const vids = alloc.alloc([4]u8, probes.len) catch return .err;
+        const vids = alloc.alloc([4]u8, probes.len) catch return sink.fail(.err, "list", "OutOfMemory");
         defer alloc.free(vids);
-        const pids = alloc.alloc([4]u8, probes.len) catch return .err;
+        const pids = alloc.alloc([4]u8, probes.len) catch return sink.fail(.err, "list", "OutOfMemory");
         defer alloc.free(pids);
-        const serials = alloc.alloc([64]u8, probes.len) catch return .err;
+        const serials = alloc.alloc([64]u8, probes.len) catch return sink.fail(.err, "list", "OutOfMemory");
         defer alloc.free(serials);
 
         for (probes, 0..) |*p, i| {
@@ -151,17 +208,17 @@ fn cmdInfo(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) ExitCode {
+    const sink = ErrSink{ .out = out, .err_out = err_out, .json = opts.json };
     const hint = if (opts.target) |t| target.byName(t) orelse {
-        err_out.print("info: unknown target '{s}'\n", .{t}) catch {};
-        return .usage;
+        return sink.failFmt(.usage, "info", "unknown target '{s}'", .{t});
     } else null;
 
     _ = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz, .core = opts.core }) catch |e| {
-        return failSession(err_out, "info", e);
+        return sink.failSession("info", e);
     };
     defer sess.disconnect();
 
-    const health = sess.readInfo(hint) catch |e| return failSession(err_out, "info", e);
+    const health = sess.readInfo(hint) catch |e| return sink.failSession("info", e);
     const detected = health.identifyTarget();
     const vtref_ok = if (health.vtref_mv) |mv| mv >= opts.min_vtref_mv else true;
     const target_ok = if (hint) |h| (detected != null and detected.?.id == h.id) else true;
@@ -200,22 +257,23 @@ fn cmdReset(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) ExitCode {
+    const sink = ErrSink{ .out = out, .err_out = err_out, .json = opts.json };
     _ = sess.connect(.{
         .serial = opts.serial,
         .speed_khz = opts.speed_khz,
         .under_reset = opts.reset_mode == .connect_under_reset,
         .core = opts.core,
     }) catch |e| {
-        return failSession(err_out, "reset", e);
+        return sink.failSession("reset", e);
     };
     defer sess.disconnect();
 
     if (opts.reset_mode == .connect_under_reset) {
         if (!opts.halt) {
-            sess.resumeCore() catch |e| return failSession(err_out, "reset resume", e);
+            sess.resumeCore() catch |e| return sink.failSession("reset resume", e);
         }
     } else {
-        sess.reset(opts.halt, opts.reset_mode) catch |e| return failSession(err_out, "reset", e);
+        sess.reset(opts.halt, opts.reset_mode) catch |e| return sink.failSession("reset", e);
     }
     if (opts.json) {
         json.writeLine(out, json.ResetReceipt{
@@ -237,27 +295,26 @@ fn cmdWake(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) ExitCode {
+    const sink = ErrSink{ .out = out, .err_out = err_out, .json = opts.json };
     if (opts.elf != null and opts.target == null) {
-        err_out.writeAll("wake: --target is required when flashing a recovery --elf\n") catch {};
-        return .usage;
+        return sink.fail(.usage, "wake", "--target is required when flashing a recovery --elf");
     }
     const info = target.byName(opts.target orelse "ra8d2") orelse {
-        err_out.print("wake: unknown target '{s}'\n", .{opts.target.?}) catch {};
-        return .usage;
+        return sink.failFmt(.usage, "wake", "unknown target '{s}'", .{opts.target.?});
     };
 
     var recovery: ?image.FencedImage = null;
     defer if (recovery) |*r| r.deinit(alloc);
     if (opts.elf) |elf_path| {
-        const raw = sess.readHostFile(alloc, elf_path) catch |e| return failSession(err_out, "wake", e);
+        const raw = sess.readHostFile(alloc, elf_path) catch |e| return sink.failSession("wake", e);
         defer alloc.free(raw);
         recovery = image.loadAndFence(alloc, raw, .elf, null, info.id, opts.policy) catch |e| {
-            return failImageLoad(err_out, "wake", e);
+            return sink.failImageLoad("wake", e);
         };
     }
 
     if (opts.power_cycle) {
-        sess.powerCycleBoard() catch |e| return failSession(err_out, "wake por", e);
+        sess.powerCycleBoard() catch |e| return sink.failSession("wake por", e);
     }
 
     var attempt: u32 = 0;
@@ -271,25 +328,26 @@ fn cmdWake(
             connected = true;
             break;
         } else |e| switch (e) {
-            error.ProbeNotFound, error.AmbiguousProbe, error.DuplicateSerial => return failSession(err_out, "wake", e),
+            error.ProbeNotFound, error.AmbiguousProbe, error.DuplicateSerial => return sink.failSession("wake", e),
             else => sess.sleepMs(opts.delay_ms),
         }
     }
     if (!connected) {
-        err_out.print("wake: failed to attach after {d} attempts\n", .{opts.attempts}) catch {};
-        return .timeout;
+        return sink.failFmt(.timeout, "wake", "failed to attach after {d} attempts", .{opts.attempts});
     }
     defer sess.disconnect();
 
     if (opts.reset_mode != .connect_under_reset) {
-        sess.reset(true, opts.reset_mode) catch |e| return failSession(err_out, "wake reset", e);
+        sess.reset(true, opts.reset_mode) catch |e| return sink.failSession("wake reset", e);
     }
-    sess.halt() catch |e| return failSession(err_out, "wake halt", e);
-    clearLowPowerIfRa8(sess, info) catch |e| return failSession(err_out, "wake lpscr", e);
+    sess.halt() catch |e| return sink.failSession("wake halt", e);
+    clearLowPowerIfRa8(sess, info) catch |e| return sink.failSession("wake lpscr", e);
     if (recovery) |rec| {
-        if (programSegments(alloc, sess, info, rec.image.segments, "wake flash", err_out)) |code| return code;
-        const mm = verifySegments(alloc, sess, rec.image.segments) catch |e| return failSession(err_out, "wake verify", e);
-        if (mm != null) return .verify_failed;
+        if (programSegments(alloc, sess, info, rec.image.segments, "wake flash", sink)) |code| return code;
+        const mm = verifySegments(alloc, sess, rec.image.segments) catch |e| return sink.failSession("wake verify", e);
+        if (mm) |m| {
+            return sink.failFmt(.verify_failed, "wake verify", "mismatch at 0x{X:0>8}", .{m.addr});
+        }
     }
 
     if (opts.json) {
@@ -310,16 +368,18 @@ fn cmdWake(
 pub fn verifyTargetIdentity(
     sess: sess_mod.ProbeSession,
     expected: target.TargetInfo,
-    err_out: *std.Io.Writer,
+    sink: ErrSink,
 ) HealthOrExit {
-    const health = sess.readInfo(expected) catch |e| return .{ .exit = failSession(err_out, "identify", e) };
+    const health = sess.readInfo(expected) catch |e| return .{ .exit = sink.failSession("identify", e) };
     const detected = health.identifyTarget() orelse {
-        err_out.print("identify: target CPUID=0x{X:0>8} did not verify as {s}\n", .{ health.cpuid, expected.name }) catch {};
-        return .{ .exit = .err };
+        return .{ .exit = sink.failFmt(.err, "identify", "target CPUID=0x{X:0>8} did not verify as {s}", .{
+            health.cpuid, expected.name,
+        }) };
     };
     if (detected.id != expected.id) {
-        err_out.print("identify: connected target is {s}, expected {s}\n", .{ detected.name, expected.name }) catch {};
-        return .{ .exit = .err };
+        return .{ .exit = sink.failFmt(.err, "identify", "connected target is {s}, expected {s}", .{
+            detected.name, expected.name,
+        }) };
     }
     return .{ .ok = health };
 }
@@ -336,25 +396,25 @@ pub fn clearLowPowerIfRa8(sess: sess_mod.ProbeSession, info: target.TargetInfo) 
     try sess.writeMem(info.sysc_prcr, &prcr_lock);
 }
 
-/// Read back every segment byte-for-byte, returning the first mismatch if any.
 pub fn programSegments(
     alloc: std.mem.Allocator,
     sess: sess_mod.ProbeSession,
     info: target.TargetInfo,
     segs: []const image.Segment,
     ctx: []const u8,
-    err_out: *std.Io.Writer,
+    sink: ErrSink,
 ) ?ExitCode {
     const merged = image.segment.coalesceForProgram(alloc, info, segs) catch |e| {
-        return failSession(err_out, ctx, if (e == error.OutOfMemory) error.OutOfMemory else error.IoError);
+        return sink.failSession(ctx, if (e == error.OutOfMemory) error.OutOfMemory else error.IoError);
     };
     defer image.segment.freeSegments(alloc, merged);
     for (merged) |seg| {
-        sess.programSegment(info.id, seg.addr, seg.data) catch |e| return failSession(err_out, ctx, e);
+        sess.programSegment(info.id, seg.addr, seg.data) catch |e| return sink.failSession(ctx, e);
     }
     return null;
 }
 
+/// Read back every segment byte-for-byte, returning the first mismatch if any.
 pub fn verifySegments(
     alloc: std.mem.Allocator,
     sess: sess_mod.ProbeSession,
@@ -371,29 +431,6 @@ pub fn verifySegments(
         }
     }
     return null;
-}
-
-pub fn failSession(err_out: *std.Io.Writer, ctx: []const u8, err: sess_mod.SessionError) ExitCode {
-    err_out.print("{s}: {s}\n", .{ ctx, @errorName(err) }) catch {};
-    return switch (err) {
-        error.ProbeNotFound, error.AmbiguousProbe, error.DuplicateSerial => .probe_not_found,
-        error.Timeout => .timeout,
-        else => .err,
-    };
-}
-
-pub fn failImageLoad(err_out: *std.Io.Writer, ctx: []const u8, err: anyerror) ExitCode {
-    err_out.print("{s}: {s}\n", .{ ctx, @errorName(err) }) catch {};
-    return switch (err) {
-        error.OptionMemoryProtected,
-        error.PermanentOtpProtected,
-        error.MonotonicArcProtected,
-        error.ReadOnlyFactoryRegion,
-        error.DlmTransitionProtected,
-        => .safety_refused,
-        error.MissingBaseAddress => .usage,
-        else => .err,
-    };
 }
 
 test "commands verifySegments reports exact byte mismatch address, expected, and actual" {

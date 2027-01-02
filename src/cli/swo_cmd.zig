@@ -77,24 +77,23 @@ pub fn run(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) ExitCode {
+    const sink = cmds.ErrSink{ .out = out, .err_out = err_out, .json = opts.json };
     const hint = if (opts.target) |t| target.byName(t) orelse {
-        err_out.print("swo: unknown target '{s}'\n", .{t}) catch {};
-        return .usage;
+        return sink.failFmt(.usage, "swo", "unknown target '{s}'", .{t});
     } else null;
 
     _ = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz, .core = opts.core }) catch |e| {
-        return cmds.failSession(err_out, "swo", e);
+        return sink.failSession("swo", e);
     };
     defer sess.disconnect();
 
-    const info = if (hint) |h| switch (cmds.verifyTargetIdentity(sess, h, err_out)) {
+    const info = if (hint) |h| switch (cmds.verifyTargetIdentity(sess, h, sink)) {
         .ok => h,
         .exit => |code| return code,
     } else blk: {
-        const health = sess.readInfo(null) catch |e| return cmds.failSession(err_out, "swo info", e);
+        const health = sess.readInfo(null) catch |e| return sink.failSession("swo info", e);
         break :blk health.identifyTarget() orelse {
-            err_out.writeAll("swo: unable to identify target; pass --target\n") catch {};
-            return .err;
+            return sink.fail(.err, "swo", "unable to identify target; pass --target");
         };
     };
 
@@ -108,7 +107,7 @@ pub fn run(
         .until_pattern = opts.until_pattern,
         .timeout_ms = opts.timeout_ms,
         .raw = opts.raw,
-    }, stream_writer) catch |e| return cmds.failSession(err_out, "swo", e);
+    }, stream_writer) catch |e| return sink.failSession("swo", e);
     defer res.deinit(alloc);
 
     if (opts.json) {

@@ -52,24 +52,23 @@ pub fn run(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) ExitCode {
+    const sink = cmds.ErrSink{ .out = out, .err_out = err_out, .json = opts.json };
     const hint = if (opts.target) |t| target.byName(t) orelse {
-        err_out.print("gdb: unknown target '{s}'\n", .{t}) catch {};
-        return .usage;
+        return sink.failFmt(.usage, "gdb", "unknown target '{s}'", .{t});
     } else null;
 
     const probe = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz }) catch |e| {
-        return cmds.failSession(err_out, "gdb", e);
+        return sink.failSession("gdb", e);
     };
     defer sess.disconnect();
 
-    const resolved = if (hint) |h| switch (cmds.verifyTargetIdentity(sess, h, err_out)) {
+    const resolved = if (hint) |h| switch (cmds.verifyTargetIdentity(sess, h, sink)) {
         .ok => h,
         .exit => |code| return code,
     } else blk: {
-        const health = sess.readInfo(null) catch |e| return cmds.failSession(err_out, "gdb info", e);
+        const health = sess.readInfo(null) catch |e| return sink.failSession("gdb info", e);
         break :blk health.identifyTarget() orelse {
-            err_out.writeAll("gdb: unable to identify target; pass --target\n") catch {};
-            return .err;
+            return sink.fail(.err, "gdb", "unable to identify target; pass --target");
         };
     };
 
@@ -82,7 +81,7 @@ pub fn run(
         .json = opts.json,
         .serial = probe.serial(),
     };
-    sess.serveGdb(alloc, req, out, err_out) catch |e| return cmds.failSession(err_out, "gdb", e);
+    sess.serveGdb(alloc, req, out, err_out) catch |e| return sink.failSession("gdb", e);
 
     if (opts.json) {
         var sbuf: [64]u8 = undefined;

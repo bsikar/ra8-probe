@@ -29,7 +29,19 @@ pub const reg = struct {
     pub const d0: u16 = 23;
     pub const d15: u16 = 38;
     pub const fpscr: u16 = 39;
-    pub const total_count: u16 = 40;
+
+    pub const msp_s: u16 = 40;
+    pub const psp_s: u16 = 41;
+    pub const msp_ns: u16 = 42;
+    pub const psp_ns: u16 = 43;
+    pub const msplim: u16 = 44;
+    pub const psplim: u16 = 45;
+    pub const msplim_s: u16 = 46;
+    pub const psplim_s: u16 = 47;
+    pub const msplim_ns: u16 = 48;
+    pub const psplim_ns: u16 = 49;
+    pub const vpr: u16 = 50;
+    pub const total_count: u16 = 51;
 
     /// Byte width of register `id` (8 bytes for VFP `d0..d15`, 4 bytes otherwise).
     pub fn byteWidth(id: u16) ?u8 {
@@ -85,6 +97,8 @@ pub const WatchStopKind = enum {
 pub const StopReason = struct {
     sig: u8 = signal.trap,
     thread_id: u8 = 1,
+    hwbreak: bool = false,
+    swbreak: bool = false,
     watch_kind: ?WatchStopKind = null,
     watch_addr: u32 = 0,
 
@@ -94,6 +108,20 @@ pub const StopReason = struct {
                 out,
                 "T{x:0>2}thread:{x};{s}:{x};",
                 .{ self.sig, self.thread_id, wk.tag(), self.watch_addr },
+            ) catch error.BufferTooSmall;
+        }
+        if (self.hwbreak) {
+            return std.fmt.bufPrint(
+                out,
+                "T{x:0>2}hwbreak:;thread:{x};",
+                .{ self.sig, self.thread_id },
+            ) catch error.BufferTooSmall;
+        }
+        if (self.swbreak) {
+            return std.fmt.bufPrint(
+                out,
+                "T{x:0>2}swbreak:;thread:{x};",
+                .{ self.sig, self.thread_id },
             ) catch error.BufferTooSmall;
         }
         return std.fmt.bufPrint(
@@ -131,12 +159,13 @@ pub const DebugTarget = struct {
         isHalted: *const fn (*anyopaque, u8) bool,
         readReg: *const fn (*anyopaque, u8, u16) TargetError!u64,
         writeReg: *const fn (*anyopaque, u8, u16, u64) TargetError!void,
-        readMem: *const fn (*anyopaque, u32, []u8) TargetError!void,
-        writeMem: *const fn (*anyopaque, u32, []const u8) TargetError!void,
-        setBreakpoint: *const fn (*anyopaque, BreakpointKind, u32, u32) TargetError!void,
-        removeBreakpoint: *const fn (*anyopaque, BreakpointKind, u32, u32) TargetError!void,
+        readMem: *const fn (*anyopaque, u8, u32, []u8) TargetError!void,
+        writeMem: *const fn (*anyopaque, u8, u32, []const u8) TargetError!void,
+        setBreakpoint: *const fn (*anyopaque, u8, BreakpointKind, u32, u32) TargetError!void,
+        removeBreakpoint: *const fn (*anyopaque, u8, BreakpointKind, u32, u32) TargetError!void,
         flashErase: *const fn (*anyopaque, u32, u32) TargetError!void,
         flashWrite: *const fn (*anyopaque, u32, []const u8) TargetError!void,
+        pollStop: ?*const fn (*anyopaque, u8) ?StopReason = null,
         rttStatus: ?*const fn (*anyopaque, []u8) usize = null,
         detach: ?*const fn (*anyopaque) void = null,
         kill: ?*const fn (*anyopaque) void = null,
@@ -160,23 +189,28 @@ pub const DebugTarget = struct {
     pub fn isHalted(self: DebugTarget, core: u8) bool {
         return self.vtable.isHalted(self.ptr, core);
     }
+    pub fn pollStop(self: DebugTarget, core: u8) ?StopReason {
+        if (self.vtable.pollStop) |func| return func(self.ptr, core);
+        if (self.isHalted(core)) return .{ .sig = signal.trap, .thread_id = core + 1 };
+        return null;
+    }
     pub fn readReg(self: DebugTarget, core: u8, reg_id: u16) TargetError!u64 {
         return self.vtable.readReg(self.ptr, core, reg_id);
     }
     pub fn writeReg(self: DebugTarget, core: u8, reg_id: u16, value: u64) TargetError!void {
         return self.vtable.writeReg(self.ptr, core, reg_id, value);
     }
-    pub fn readMem(self: DebugTarget, addr: u32, buf: []u8) TargetError!void {
-        return self.vtable.readMem(self.ptr, addr, buf);
+    pub fn readMem(self: DebugTarget, core: u8, addr: u32, buf: []u8) TargetError!void {
+        return self.vtable.readMem(self.ptr, core, addr, buf);
     }
-    pub fn writeMem(self: DebugTarget, addr: u32, data: []const u8) TargetError!void {
-        return self.vtable.writeMem(self.ptr, addr, data);
+    pub fn writeMem(self: DebugTarget, core: u8, addr: u32, data: []const u8) TargetError!void {
+        return self.vtable.writeMem(self.ptr, core, addr, data);
     }
-    pub fn setBreakpoint(self: DebugTarget, kind: BreakpointKind, addr: u32, len: u32) TargetError!void {
-        return self.vtable.setBreakpoint(self.ptr, kind, addr, len);
+    pub fn setBreakpoint(self: DebugTarget, core: u8, kind: BreakpointKind, addr: u32, len: u32) TargetError!void {
+        return self.vtable.setBreakpoint(self.ptr, core, kind, addr, len);
     }
-    pub fn removeBreakpoint(self: DebugTarget, kind: BreakpointKind, addr: u32, len: u32) TargetError!void {
-        return self.vtable.removeBreakpoint(self.ptr, kind, addr, len);
+    pub fn removeBreakpoint(self: DebugTarget, core: u8, kind: BreakpointKind, addr: u32, len: u32) TargetError!void {
+        return self.vtable.removeBreakpoint(self.ptr, core, kind, addr, len);
     }
     pub fn flashErase(self: DebugTarget, addr: u32, len: u32) TargetError!void {
         return self.vtable.flashErase(self.ptr, addr, len);
@@ -204,6 +238,9 @@ test "reg widths, BreakpointKind codes, and StopReason formatting" {
     try std.testing.expectEqual(@as(?u8, 8), reg.byteWidth(reg.d0));
     try std.testing.expectEqual(@as(?u8, 8), reg.byteWidth(reg.d15));
     try std.testing.expectEqual(@as(?u8, 4), reg.byteWidth(reg.fpscr));
+    try std.testing.expectEqual(@as(?u8, 4), reg.byteWidth(reg.msp_s));
+    try std.testing.expectEqual(@as(?u8, 4), reg.byteWidth(reg.msplim));
+    try std.testing.expectEqual(@as(?u8, 4), reg.byteWidth(reg.vpr));
     try std.testing.expectEqual(@as(?u8, null), reg.byteWidth(reg.total_count));
 
     try std.testing.expectEqual(BreakpointKind.hardware, BreakpointKind.fromCode(1).?);
@@ -213,6 +250,12 @@ test "reg widths, BreakpointKind codes, and StopReason formatting" {
     var buf: [64]u8 = undefined;
     const trap_reply = try (StopReason{ .sig = signal.trap, .thread_id = 2 }).formatReply(&buf);
     try std.testing.expectEqualStrings("T05thread:2;", trap_reply);
+
+    const hwbp_reply = try (StopReason{ .sig = signal.trap, .thread_id = 1, .hwbreak = true }).formatReply(&buf);
+    try std.testing.expectEqualStrings("T05hwbreak:;thread:1;", hwbp_reply);
+
+    const swbp_reply = try (StopReason{ .sig = signal.trap, .thread_id = 2, .swbreak = true }).formatReply(&buf);
+    try std.testing.expectEqualStrings("T05swbreak:;thread:2;", swbp_reply);
 
     const wp_reply = try (StopReason{
         .sig = signal.trap,

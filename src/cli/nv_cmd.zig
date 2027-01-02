@@ -22,11 +22,12 @@ pub fn cmdFlash(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) ExitCode {
-    const info = resolveRequiredTarget(opts.target, "flash", err_out) orelse return .usage;
-    const raw = sess.readHostFile(alloc, opts.path) catch |e| return cmds.failSession(err_out, "flash", e);
+    const sink = cmds.ErrSink{ .out = out, .err_out = err_out, .json = opts.json };
+    const info = resolveRequiredTarget(opts.target, "flash", sink) orelse return .usage;
+    const raw = sess.readHostFile(alloc, opts.path) catch |e| return sink.failSession("flash", e);
     defer alloc.free(raw);
     var fenced = image.loadAndFence(alloc, raw, opts.format, opts.addr, info.id, opts.policy) catch |e| {
-        return cmds.failImageLoad(err_out, "flash", e);
+        return sink.failImageLoad("flash", e);
     };
     defer fenced.deinit(alloc);
 
@@ -35,30 +36,29 @@ pub fn cmdFlash(
         .speed_khz = opts.speed_khz,
         .under_reset = opts.reset_mode == .connect_under_reset,
     }) catch |e| {
-        return cmds.failSession(err_out, "flash", e);
+        return sink.failSession("flash", e);
     };
     defer sess.disconnect();
 
-    switch (cmds.verifyTargetIdentity(sess, info, err_out)) {
+    switch (cmds.verifyTargetIdentity(sess, info, sink)) {
         .ok => {},
         .exit => |code| return code,
     }
-    cmds.clearLowPowerIfRa8(sess, info) catch |e| return cmds.failSession(err_out, "flash lpscr", e);
+    cmds.clearLowPowerIfRa8(sess, info) catch |e| return sink.failSession("flash lpscr", e);
 
-    if (cmds.programSegments(alloc, sess, info, fenced.image.segments, "flash program", err_out)) |code| return code;
+    if (cmds.programSegments(alloc, sess, info, fenced.image.segments, "flash program", sink)) |code| return code;
     if (opts.verify) {
         const mismatch = cmds.verifySegments(alloc, sess, fenced.image.segments) catch |e| {
-            return cmds.failSession(err_out, "flash verify", e);
+            return sink.failSession("flash verify", e);
         };
         if (mismatch) |m| {
-            err_out.print("flash: verify mismatch at 0x{X:0>8} (expected 0x{X:0>2}, got 0x{X:0>2})\n", .{
+            return sink.failFmt(.verify_failed, "flash", "verify mismatch at 0x{X:0>8} (expected 0x{X:0>2}, got 0x{X:0>2})", .{
                 m.addr, m.expected, m.actual,
-            }) catch {};
-            return .verify_failed;
+            });
         }
     }
     if (opts.reset or opts.run or opts.halt) {
-        sess.reset(opts.halt, opts.reset_mode) catch |e| return cmds.failSession(err_out, "flash reset", e);
+        sess.reset(opts.halt, opts.reset_mode) catch |e| return sink.failSession("flash reset", e);
     }
     return emitFlashResult(opts, info, fenced, out);
 }
@@ -99,21 +99,22 @@ pub fn cmdVerify(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) ExitCode {
-    const info = resolveRequiredTarget(opts.target, "verify", err_out) orelse return .usage;
-    const raw = sess.readHostFile(alloc, opts.path) catch |e| return cmds.failSession(err_out, "verify", e);
+    const sink = cmds.ErrSink{ .out = out, .err_out = err_out, .json = opts.json };
+    const info = resolveRequiredTarget(opts.target, "verify", sink) orelse return .usage;
+    const raw = sess.readHostFile(alloc, opts.path) catch |e| return sink.failSession("verify", e);
     defer alloc.free(raw);
     var fenced = image.loadAndFence(alloc, raw, opts.format, opts.addr, info.id, opts.policy) catch |e| {
-        return cmds.failImageLoad(err_out, "verify", e);
+        return sink.failImageLoad("verify", e);
     };
     defer fenced.deinit(alloc);
 
     _ = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz }) catch |e| {
-        return cmds.failSession(err_out, "verify", e);
+        return sink.failSession("verify", e);
     };
     defer sess.disconnect();
 
     const mismatch = cmds.verifySegments(alloc, sess, fenced.image.segments) catch |e| {
-        return cmds.failSession(err_out, "verify", e);
+        return sink.failSession("verify", e);
     };
     if (opts.json) {
         json.writeLine(out, json.VerifyReceipt{
@@ -143,29 +144,29 @@ pub fn cmdErase(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) ExitCode {
-    const info = resolveRequiredTarget(opts.target, "erase", err_out) orelse return .usage;
+    const sink = cmds.ErrSink{ .out = out, .err_out = err_out, .json = opts.json };
+    const info = resolveRequiredTarget(opts.target, "erase", sink) orelse return .usage;
     const erase_addr = opts.addr orelse if (opts.data_flash)
         (info.data_nv orelse {
-            err_out.print("erase: target '{s}' has no data flash\n", .{info.name}) catch {};
-            return .usage;
+            return sink.failFmt(.usage, "erase", "target '{s}' has no data flash", .{info.name});
         }).base
     else
         info.code_nv.base;
     const erase_len = opts.len orelse if (opts.data_flash) info.data_nv.?.size else info.code_nv.size;
 
-    if (checkRangeSafety(info.id, erase_addr, erase_len, opts.policy, err_out)) |code| return code;
+    if (checkRangeSafety(info.id, erase_addr, erase_len, opts.policy, sink)) |code| return code;
 
     _ = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz }) catch |e| {
-        return cmds.failSession(err_out, "erase", e);
+        return sink.failSession("erase", e);
     };
     defer sess.disconnect();
 
-    switch (cmds.verifyTargetIdentity(sess, info, err_out)) {
+    switch (cmds.verifyTargetIdentity(sess, info, sink)) {
         .ok => {},
         .exit => |code| return code,
     }
     const kind: sess_mod.EraseKind = if (opts.data_flash) .data_flash else if (opts.chip) .code_chip else .code_range;
-    const rep = sess.eraseRegion(info.id, kind, opts.addr, opts.len) catch |e| return cmds.failSession(err_out, "erase", e);
+    const rep = sess.eraseRegion(info.id, kind, opts.addr, opts.len) catch |e| return sink.failSession("erase", e);
 
     if (opts.json) {
         json.writeLine(out, json.EraseReceipt{
@@ -188,9 +189,10 @@ pub fn cmdBoot(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) ExitCode {
+    const sink = cmds.ErrSink{ .out = out, .err_out = err_out, .json = opts.json };
     switch (opts.action) {
         .info => {
-            const bi = sess.bootInfo(opts.port) catch |e| return cmds.failSession(err_out, "boot info", e);
+            const bi = sess.bootInfo(opts.port) catch |e| return sink.failSession("boot info", e);
             return emitBoot(opts.json, out, .{
                 .status = "OK",
                 .action = "info",
@@ -203,12 +205,11 @@ pub fn cmdBoot(
         .dlm => {
             if (opts.transition != null or opts.initialize) {
                 safety.checkDlmTransition(opts.policy) catch |e| {
-                    err_out.print("boot dlm: safety fence refused ({s})\n", .{@errorName(e)}) catch {};
-                    return .safety_refused;
+                    return sink.failFmt(.safety_refused, "boot dlm", "safety fence refused ({s})", .{@errorName(e)});
                 };
             }
             const bi = sess.bootDlm(opts.port, .{ .initialize = opts.initialize, .transition = opts.transition }) catch |e| {
-                return cmds.failSession(err_out, "boot dlm", e);
+                return sink.failSession("boot dlm", e);
             };
             return emitBoot(opts.json, out, .{
                 .status = "OK",
@@ -219,8 +220,8 @@ pub fn cmdBoot(
                 .idau_boundary = bi.idau_boundary,
             });
         },
-        .flash => return cmdBootFlash(alloc, opts, sess, out, err_out),
-        .erase => return cmdBootErase(opts, sess, out, err_out),
+        .flash => return cmdBootFlash(alloc, opts, sess, out, sink),
+        .erase => return cmdBootErase(opts, sess, out, sink),
     }
 }
 
@@ -229,17 +230,17 @@ fn cmdBootFlash(
     opts: args.BootOpts,
     sess: sess_mod.ProbeSession,
     out: *std.Io.Writer,
-    err_out: *std.Io.Writer,
+    sink: cmds.ErrSink,
 ) ExitCode {
-    const info = resolveRequiredTarget(opts.target, "boot flash", err_out) orelse return .usage;
-    const raw = sess.readHostFile(alloc, opts.path.?) catch |e| return cmds.failSession(err_out, "boot flash", e);
+    const info = resolveRequiredTarget(opts.target, "boot flash", sink) orelse return .usage;
+    const raw = sess.readHostFile(alloc, opts.path.?) catch |e| return sink.failSession("boot flash", e);
     defer alloc.free(raw);
     var fenced = image.loadAndFence(alloc, raw, null, opts.addr, info.id, opts.policy) catch |e| {
-        return cmds.failImageLoad(err_out, "boot flash", e);
+        return sink.failImageLoad("boot flash", e);
     };
     defer fenced.deinit(alloc);
     for (fenced.image.segments) |seg| {
-        sess.bootFlash(opts.port, info.id, seg.addr, seg.data) catch |e| return cmds.failSession(err_out, "boot flash", e);
+        sess.bootFlash(opts.port, info.id, seg.addr, seg.data) catch |e| return sink.failSession("boot flash", e);
     }
     return emitBoot(opts.json, out, .{
         .status = "OK",
@@ -253,13 +254,13 @@ fn cmdBootErase(
     opts: args.BootOpts,
     sess: sess_mod.ProbeSession,
     out: *std.Io.Writer,
-    err_out: *std.Io.Writer,
+    sink: cmds.ErrSink,
 ) ExitCode {
-    const info = resolveRequiredTarget(opts.target, "boot erase", err_out) orelse return .usage;
+    const info = resolveRequiredTarget(opts.target, "boot erase", sink) orelse return .usage;
     const check_addr = opts.addr orelse info.code_nv.base;
-    if (checkRangeSafety(info.id, check_addr, opts.len orelse 1, opts.policy, err_out)) |code| return code;
+    if (checkRangeSafety(info.id, check_addr, opts.len orelse 1, opts.policy, sink)) |code| return code;
     const erased = sess.bootErase(opts.port, info.id, opts.addr, opts.len) catch |e| {
-        return cmds.failSession(err_out, "boot erase", e);
+        return sink.failSession("boot erase", e);
     };
     return emitBoot(opts.json, out, .{
         .status = "OK",
@@ -274,32 +275,32 @@ fn checkRangeSafety(
     addr: u32,
     len: u32,
     policy: safety.Policy,
-    err_out: *std.Io.Writer,
+    sink: cmds.ErrSink,
 ) ?ExitCode {
     if (len == 0) return null;
     if (@as(u64, addr) + len > (@as(u64, 1) << 32)) {
-        err_out.writeAll("erase: address range overflow\n") catch {};
-        return .usage;
+        return sink.fail(.usage, "erase", "address range overflow");
     }
     const probe_byte = [_]u8{0x00};
     for (safety.windowsFor(dev)) |win| {
         const ov = win.overlap(addr, len) orelse continue;
         const ov_addr: u32 = @intCast(ov.start);
         if (safety.checkWrite(dev, ov_addr, &probe_byte, policy)) |_| {} else |e| {
-            err_out.print("erase: safety fence refused 0x{X:0>8} ({s})\n", .{ ov_addr, @errorName(e) }) catch {};
-            return .safety_refused;
+            return sink.failFmt(.safety_refused, "erase", "safety fence refused 0x{X:0>8} ({s})", .{
+                ov_addr, @errorName(e),
+            });
         }
     }
     return null;
 }
 
-fn resolveRequiredTarget(name: ?[]const u8, ctx: []const u8, err_out: *std.Io.Writer) ?target.TargetInfo {
+fn resolveRequiredTarget(name: ?[]const u8, ctx: []const u8, sink: cmds.ErrSink) ?target.TargetInfo {
     const raw = name orelse {
-        err_out.print("{s}: --target is required\n", .{ctx}) catch {};
+        _ = sink.fail(.usage, ctx, "--target is required");
         return null;
     };
     return target.byName(raw) orelse {
-        err_out.print("{s}: unknown target '{s}'\n", .{ ctx, raw }) catch {};
+        _ = sink.failFmt(.usage, ctx, "unknown target '{s}'", .{raw});
         return null;
     };
 }
@@ -331,7 +332,6 @@ test "boot flash and erase enforce Option-Setting safety fence before ROM transp
     const be_bad = try args.parse(&.{ "boot", "erase", "--target", "ra8d2", "--addr", "0x02E076A0", "--len", "32" });
     try std.testing.expectEqual(ExitCode.safety_refused, cmdBoot(alloc, be_bad.boot, m.session(), &out.writer, &err.writer));
 
-    // Missing --target on boot flash/erase fails closed with usage instead of defaulting to ra8d2.
     const bf_no_tgt = try args.parse(&.{ "boot", "flash", "app.hex" });
     try std.testing.expectEqual(ExitCode.usage, cmdBoot(alloc, bf_no_tgt.boot, m.session(), &out.writer, &err.writer));
     const be_no_tgt = try args.parse(&.{ "boot", "erase", "--addr", "0x0100A100", "--len", "32" });

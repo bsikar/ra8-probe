@@ -24,47 +24,46 @@ pub fn run(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) ExitCode {
+    const sink = cmds.ErrSink{ .out = out, .err_out = err_out, .json = opts.json };
     if (opts.flash_before and opts.elf == null) {
-        err_out.writeAll("rtt: --flash requires --elf\n") catch {};
-        return .usage;
+        return sink.fail(.usage, "rtt", "--flash requires --elf");
     }
 
     const hint = if (opts.target) |t| target.byName(t) orelse {
-        err_out.print("rtt: unknown target '{s}'\n", .{t}) catch {};
-        return .usage;
+        return sink.failFmt(.usage, "rtt", "unknown target '{s}'", .{t});
     } else null;
 
     var loaded_img: ?image.Image = null;
     defer if (loaded_img) |*img| img.deinit(alloc);
     if (opts.elf) |elf_path| {
-        const raw = sess.readHostFile(alloc, elf_path) catch |e| return cmds.failSession(err_out, "rtt", e);
+        const raw = sess.readHostFile(alloc, elf_path) catch |e| return sink.failSession("rtt", e);
         defer alloc.free(raw);
         loaded_img = image.load(alloc, raw, .elf, null) catch |e| {
-            return cmds.failImageLoad(err_out, "rtt", e);
+            return sink.failImageLoad("rtt", e);
         };
     }
 
     _ = sess.connect(.{ .serial = opts.serial, .speed_khz = opts.speed_khz, .core = opts.core }) catch |e| {
-        return cmds.failSession(err_out, "rtt", e);
+        return sink.failSession("rtt", e);
     };
     defer sess.disconnect();
 
-    const info = switch (resolveTarget(sess, hint, err_out)) {
+    const info = switch (resolveTarget(sess, hint, sink)) {
         .ok => |t| t,
         .exit => |code| return code,
     };
     if (opts.flash_before) {
         const img_ptr = &loaded_img.?;
         _ = image.segment.applySafetyFence(alloc, img_ptr, info.id, .{}) catch |e| {
-            return cmds.failImageLoad(err_out, "rtt flash", e);
+            return sink.failImageLoad("rtt flash", e);
         };
-        if (flashAndRun(alloc, sess, info, img_ptr.segments, err_out)) |code| return code;
+        if (flashAndRun(alloc, sess, info, img_ptr.segments, sink)) |code| return code;
     }
 
     if (opts.buf_symbol) |sym_name| {
-        return runSymbolDump(alloc, opts, info, loaded_img.?, sym_name, sess, out, err_out);
+        return runSymbolDump(alloc, opts, info, loaded_img.?, sym_name, sess, out, err_out, sink);
     }
-    return runLiveRtt(alloc, opts, info, loaded_img, sess, out, err_out);
+    return runLiveRtt(alloc, opts, info, loaded_img, sess, out, err_out, sink);
 }
 
 const TargetOrExit = union(enum) {
@@ -75,18 +74,17 @@ const TargetOrExit = union(enum) {
 fn resolveTarget(
     sess: sess_mod.ProbeSession,
     hint: ?target.TargetInfo,
-    err_out: *std.Io.Writer,
+    sink: cmds.ErrSink,
 ) TargetOrExit {
     if (hint) |h| {
-        return switch (cmds.verifyTargetIdentity(sess, h, err_out)) {
+        return switch (cmds.verifyTargetIdentity(sess, h, sink)) {
             .ok => .{ .ok = h },
             .exit => |code| .{ .exit = code },
         };
     }
-    const health = sess.readInfo(null) catch |e| return .{ .exit = cmds.failSession(err_out, "rtt info", e) };
+    const health = sess.readInfo(null) catch |e| return .{ .exit = sink.failSession("rtt info", e) };
     const found = health.identifyTarget() orelse {
-        err_out.writeAll("rtt: unable to identify target; pass --target\n") catch {};
-        return .{ .exit = .err };
+        return .{ .exit = sink.fail(.err, "rtt", "unable to identify target; pass --target") };
     };
     return .{ .ok = found };
 }
@@ -96,13 +94,13 @@ fn flashAndRun(
     sess: sess_mod.ProbeSession,
     info: target.TargetInfo,
     segments: []const image.Segment,
-    err_out: *std.Io.Writer,
+    sink: cmds.ErrSink,
 ) ?ExitCode {
-    cmds.clearLowPowerIfRa8(sess, info) catch |e| return cmds.failSession(err_out, "rtt lpscr", e);
-    if (cmds.programSegments(alloc, sess, info, segments, "rtt flash", err_out)) |code| return code;
-    const mismatch = cmds.verifySegments(alloc, sess, segments) catch |e| return cmds.failSession(err_out, "rtt verify", e);
-    if (mismatch != null) return .verify_failed;
-    sess.reset(false, .sysresetreq) catch |e| return cmds.failSession(err_out, "rtt reset", e);
+    cmds.clearLowPowerIfRa8(sess, info) catch |e| return sink.failSession("rtt lpscr", e);
+    if (cmds.programSegments(alloc, sess, info, segments, "rtt flash", sink)) |code| return code;
+    const mismatch = cmds.verifySegments(alloc, sess, segments) catch |e| return sink.failSession("rtt verify", e);
+    if (mismatch) |m| return sink.failFmt(.verify_failed, "rtt verify", "mismatch at 0x{X:0>8}", .{m.addr});
+    sess.reset(false, .sysresetreq) catch |e| return sink.failSession("rtt reset", e);
     return null;
 }
 
@@ -114,21 +112,20 @@ fn runLiveRtt(
     sess: sess_mod.ProbeSession,
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
+    sink: cmds.ErrSink,
 ) ExitCode {
     const found = rtt.discover(sess.rttMem(), info, .{
         .image = opt_img,
         .explicit_addr = opts.cb_addr,
     }) catch |e| {
-        err_out.print("rtt: _SEGGER_RTT discovery failed ({s})\n", .{@errorName(e)}) catch {};
-        return if (e == error.Timeout) .timeout else .err;
+        return sink.failFmt(if (e == error.Timeout) .timeout else .err, "rtt", "_SEGGER_RTT discovery failed ({s})", .{@errorName(e)});
     };
 
     var rtt_sess = rtt.RttSession.init(sess.rttMem(), info, found.cb);
     var bytes_sent: usize = 0;
     if (opts.send_text) |payload| {
         bytes_sent = writeDownAll(&rtt_sess, opts.down_channel, payload, opts.timeout_ms, opts.poll_ms, sess.rttClock()) catch |e| {
-            err_out.print("rtt: down-channel write failed ({s})\n", .{@errorName(e)}) catch {};
-            return if (e == error.Timeout) .timeout else .err;
+            return sink.failFmt(if (e == error.Timeout) .timeout else .err, "rtt", "down-channel write failed ({s})", .{@errorName(e)});
         };
     }
 
@@ -137,18 +134,15 @@ fn runLiveRtt(
 
     const res = if (opts.channel_count > 1)
         pollMultiChannel(alloc, &rtt_sess, opts, &collected, sess.rttClock(), out) catch |e| {
-            err_out.print("rtt: multi-channel poll failed ({s})\n", .{@errorName(e)}) catch {};
-            return if (e == error.Timeout) .timeout else .err;
+            return sink.failFmt(if (e == error.Timeout) .timeout else .err, "rtt", "multi-channel poll failed ({s})", .{@errorName(e)});
         }
     else if (opts.send_text != null and opts.until_pattern == null and opts.negative_pattern == null and !opts.stream)
         drainOnce(alloc, &rtt_sess, opts.channel, &collected) catch |e| {
-            err_out.print("rtt: drain failed ({s})\n", .{@errorName(e)}) catch {};
-            return if (e == error.Timeout) .timeout else .err;
+            return sink.failFmt(if (e == error.Timeout) .timeout else .err, "rtt", "drain failed ({s})", .{@errorName(e)});
         }
     else if (opts.stream and opts.json)
         pollStreamJson(alloc, &rtt_sess, opts, &collected, sess.rttClock(), out) catch |e| {
-            err_out.print("rtt: stream poll failed ({s})\n", .{@errorName(e)}) catch {};
-            return if (e == error.Timeout) .timeout else .err;
+            return sink.failFmt(if (e == error.Timeout) .timeout else .err, "rtt", "stream poll failed ({s})", .{@errorName(e)});
         }
     else
         rtt_sess.pollUntil(alloc, opts.channel, &collected, .{
@@ -158,8 +152,7 @@ fn runLiveRtt(
             .poll_interval_ms = opts.poll_ms,
             .stream_out = if (opts.stream and !opts.json) out else null,
         }, sess.rttClock()) catch |e| {
-            err_out.print("rtt: poll failed ({s})\n", .{@errorName(e)}) catch {};
-            return if (e == error.Timeout) .timeout else .err;
+            return sink.failFmt(if (e == error.Timeout) .timeout else .err, "rtt", "poll failed ({s})", .{@errorName(e)});
         };
 
     const mode_label: []const u8 = if (opts.stream) "live_rtt_stream" else "live_rtt";
@@ -297,12 +290,12 @@ fn runSymbolDump(
     sess: sess_mod.ProbeSession,
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
+    sink: cmds.ErrSink,
 ) ExitCode {
     const sym = img.findSymbol(sym_name) orelse {
-        err_out.print("rtt: symbol '{s}' not found in ELF\n", .{sym_name}) catch {};
-        return .err;
+        return sink.failFmt(.err, "rtt", "symbol '{s}' not found in ELF", .{sym_name});
     };
-    const raw_buf = alloc.alloc(u8, opts.buf_bytes) catch return .err;
+    const raw_buf = alloc.alloc(u8, opts.buf_bytes) catch return sink.fail(.err, "rtt", "OutOfMemory");
     defer alloc.free(raw_buf);
     var clean: std.ArrayList(u8) = .empty;
     defer clean.deinit(alloc);
@@ -311,8 +304,7 @@ fn runSymbolDump(
     var status: rtt.PollStatus = if (opts.until_pattern != null) .timed_out else .drained;
     while (true) {
         _ = rtt.readSymbolBuffer(sess.rttMem(), info, img, sym_name, raw_buf) catch |e| {
-            err_out.print("rtt: symbol read failed ({s})\n", .{@errorName(e)}) catch {};
-            return .err;
+            return sink.failFmt(.err, "rtt", "symbol read failed ({s})", .{@errorName(e)});
         };
         clean.clearRetainingCapacity();
         for (raw_buf) |b| {

@@ -20,6 +20,7 @@ pub const rtt_cmd = @import("rtt_cmd.zig");
 pub const gdb_cmd = @import("gdb_cmd.zig");
 pub const fault_cmd = @import("fault_cmd.zig");
 pub const swo_cmd = @import("swo_cmd.zig");
+pub const config_area_cmd = @import("config_area_cmd.zig");
 
 pub const ExitCode = args.ExitCode;
 pub const Command = args.Command;
@@ -138,4 +139,105 @@ test "CLI reset, wake POR recovery, boot DLM safety fence, and timeout exit code
     // Multi-probe ambiguity fails closed with ExitCode.probe_not_found (4).
     m.addProbe(transport.ProbeInfo.init(.cmsis_dap_v2, 0x0D28, 0x0204, "000000000099", "CMSIS-DAP"));
     try std.testing.expectEqual(ExitCode.probe_not_found, runMock(alloc, &m, &.{ "reset", "--run" }, &out, &err));
+}
+
+test "CLI emits valid json.ErrorReceipt on parse errors and subcommand failures when --json is set" {
+    const alloc = std.testing.allocator;
+    var m = MockSession.initDefault(.ra8d2);
+    const otp_elf = try image.elf.buildTestElf(alloc, 0x02E0_76A0, &.{ 0x00, 0x11, 0x22, 0x33 }, null, 0);
+    defer alloc.free(otp_elf);
+    m.addFile("otp.elf", otp_elf);
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(alloc);
+    defer err.deinit();
+
+    const expectErrorJson = struct {
+        fn check(a: std.mem.Allocator, raw: []const u8, want_code: ExitCode) !void {
+            const parsed = try std.json.parseFromSlice(json.ErrorReceipt, a, std.mem.trim(u8, raw, "\r\n"), .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings("ERROR", parsed.value.status);
+            try std.testing.expectEqual(want_code.code(), parsed.value.code);
+            try std.testing.expect(parsed.value.reason.len > 0);
+        }
+    }.check;
+
+    // 1. CLI parse errors (unknown command & unknown flag) with --json.
+    try std.testing.expectEqual(ExitCode.usage, runMock(alloc, &m, &.{ "bogus-cmd", "--json" }, &out, &err));
+    try expectErrorJson(alloc, out.written(), .usage);
+
+    try std.testing.expectEqual(ExitCode.usage, runMock(alloc, &m, &.{ "flash", "--bad-flag", "--json" }, &out, &err));
+    try expectErrorJson(alloc, out.written(), .usage);
+
+    // 2. Safety refusal on flash, erase, boot dlm, memprobe write32, config-area write.
+    try std.testing.expectEqual(ExitCode.safety_refused, runMock(alloc, &m, &.{ "flash", "otp.elf", "--target", "ek-ra8d2", "--json" }, &out, &err));
+    try expectErrorJson(alloc, out.written(), .safety_refused);
+
+    try std.testing.expectEqual(ExitCode.safety_refused, runMock(alloc, &m, &.{ "erase", "--target", "ek-ra8d2", "--addr", "0x02C9F000", "--len", "64", "--json" }, &out, &err));
+    try expectErrorJson(alloc, out.written(), .safety_refused);
+
+    try std.testing.expectEqual(ExitCode.safety_refused, runMock(alloc, &m, &.{ "boot", "dlm", "--transition", "LCK_DBG", "--json" }, &out, &err));
+    try expectErrorJson(alloc, out.written(), .safety_refused);
+
+    try std.testing.expectEqual(ExitCode.safety_refused, runMock(alloc, &m, &.{ "memprobe", "write32", "0x02E076A0", "0x1", "--target", "ek-ra8d2", "--json" }, &out, &err));
+    try expectErrorJson(alloc, out.written(), .safety_refused);
+
+    // 3. Unknown target and missing file across subcommands.
+    try std.testing.expectEqual(ExitCode.usage, runMock(alloc, &m, &.{ "info", "--target", "no-such-mcu", "--json" }, &out, &err));
+    try expectErrorJson(alloc, out.written(), .usage);
+
+    try std.testing.expectEqual(ExitCode.err, runMock(alloc, &m, &.{ "flash", "missing.elf", "--target", "ek-ra8d2", "--json" }, &out, &err));
+    try expectErrorJson(alloc, out.written(), .err);
+
+    // 4. Probe-not-found across info, reset, gdb, fault-dump, swo, rtt, config-area.
+    m.clearProbes();
+    for ([_][]const []const u8{
+        &.{ "info", "--target", "ek-ra8d2", "--json" },
+        &.{ "reset", "--halt", "--json" },
+        &.{ "gdb", "--target", "ek-ra8d2", "--once", "--json" },
+        &.{ "fault-dump", "--target", "ek-ra8d2", "--json" },
+        &.{ "swo", "--target", "ek-ra8d2", "--json" },
+        &.{ "rtt", "--target", "ek-ra8d2", "--json" },
+        &.{ "config-area", "--target", "ek-ra8d2", "--json" },
+    }) |cmd_argv| {
+        try std.testing.expectEqual(ExitCode.probe_not_found, runMock(alloc, &m, cmd_argv, &out, &err));
+        try expectErrorJson(alloc, out.written(), .probe_not_found);
+    }
+}
+
+test "CLI end-to-end info, flash, verify, erase, gdb, and config-area across all 4 board aliases" {
+    const alloc = std.testing.allocator;
+    const target_mod = @import("../target.zig");
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(alloc);
+    defer err.deinit();
+
+    const boards = [_][]const u8{ "ek-ra8d2", "ek-ra8p1", "fpb-ra8e1", "fpb-ra4t1" };
+    for (boards) |board| {
+        const info = target_mod.byName(board).?;
+        var m = MockSession.initDefault(info.id);
+        const elf_bytes = try image.elf.buildTestElf(alloc, info.code_nv.base, &.{ 0x11, 0x22, 0x33, 0x44 }, null, 0);
+        defer alloc.free(elf_bytes);
+        m.addFile("app.elf", elf_bytes);
+
+        try std.testing.expectEqual(ExitCode.ok, runMock(alloc, &m, &.{ "info", "--board", board, "--json" }, &out, &err));
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"status\":\"PASS\"") != null);
+
+        try std.testing.expectEqual(ExitCode.ok, runMock(alloc, &m, &.{ "flash", "app.elf", "--board", board, "--json" }, &out, &err));
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"status\":\"OK\"") != null);
+
+        try std.testing.expectEqual(ExitCode.ok, runMock(alloc, &m, &.{ "verify", "app.elf", "--board", board, "--json" }, &out, &err));
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"status\":\"PASS\"") != null);
+
+        try std.testing.expectEqual(ExitCode.ok, runMock(alloc, &m, &.{ "erase", "--board", board, "--json" }, &out, &err));
+        try std.testing.expectEqual(@as(u8, 0xFF), m.code_mem[0]);
+
+        try std.testing.expectEqual(ExitCode.ok, runMock(alloc, &m, &.{ "config-area", "--board", board, "--json" }, &out, &err));
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"read_only\":true") != null);
+
+        try std.testing.expectEqual(ExitCode.ok, runMock(alloc, &m, &.{ "gdb", "--board", board, "--once", "--json" }, &out, &err));
+        try std.testing.expectEqual(@as(u32, 1), m.gdb_serve_count);
+    }
 }

@@ -132,6 +132,7 @@ pub const HostTcpStream = struct {
             .ptr = self,
             .vtable = &.{
                 .read = readFn,
+                .readTimeout = readTimeoutFn,
                 .writeAll = writeAllFn,
                 .close = closeFn,
             },
@@ -142,6 +143,16 @@ pub const HostTcpStream = struct {
         const self: *HostTcpStream = @ptrCast(@alignCast(ptr));
         return self.stream.read(buf) catch |e| switch (e) {
             error.EndOfStream => error.EndOfStream,
+            error.Timeout => error.Timeout,
+            else => error.IoError,
+        };
+    }
+
+    fn readTimeoutFn(ptr: *anyopaque, buf: []u8, timeout_ms: u32) probe.gdb.server.StreamError!usize {
+        const self: *HostTcpStream = @ptrCast(@alignCast(ptr));
+        return self.stream.readTimeout(buf, timeout_ms) catch |e| switch (e) {
+            error.EndOfStream => error.EndOfStream,
+            error.Timeout => error.Timeout,
             else => error.IoError,
         };
     }

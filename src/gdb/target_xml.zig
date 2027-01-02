@@ -2,7 +2,8 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Armv8.1-M (Cortex-M85) and Armv8-M (Cortex-M33) GDB target description XML
-//! (`qXfer:features:read:target.xml`) with chunked `m`/`l` pagination.
+//! (`qXfer:features:read:target.xml`) with TrustZone banked stack/limit
+//! registers, Cortex-M85 MVE `vpr`, and chunked `m`/`l` pagination.
 
 const std = @import("std");
 const packet = @import("packet.zig");
@@ -21,7 +22,7 @@ pub const CoreProfile = enum {
     }
 };
 
-const target_xml_cm85 =
+const common_xml_body =
     \\<?xml version="1.0"?>
     \\<!DOCTYPE target SYSTEM "gdb-target.dtd">
     \\<target version="1.0">
@@ -52,6 +53,18 @@ const target_xml_cm85 =
     \\<reg name="basepri" bitsize="32" regnum="20" type="uint32"/>
     \\<reg name="faultmask" bitsize="32" regnum="21" type="uint32"/>
     \\<reg name="control" bitsize="32" regnum="22" type="uint32"/>
+    \\<reg name="msplim" bitsize="32" regnum="44" type="data_ptr"/>
+    \\<reg name="psplim" bitsize="32" regnum="45" type="data_ptr"/>
+    \\</feature>
+    \\<feature name="org.gnu.gdb.arm.secext">
+    \\<reg name="msp_s" bitsize="32" regnum="40" type="data_ptr"/>
+    \\<reg name="psp_s" bitsize="32" regnum="41" type="data_ptr"/>
+    \\<reg name="msp_ns" bitsize="32" regnum="42" type="data_ptr"/>
+    \\<reg name="psp_ns" bitsize="32" regnum="43" type="data_ptr"/>
+    \\<reg name="msplim_s" bitsize="32" regnum="46" type="data_ptr"/>
+    \\<reg name="psplim_s" bitsize="32" regnum="47" type="data_ptr"/>
+    \\<reg name="msplim_ns" bitsize="32" regnum="48" type="data_ptr"/>
+    \\<reg name="psplim_ns" bitsize="32" regnum="49" type="data_ptr"/>
     \\</feature>
     \\<feature name="org.gnu.gdb.arm.vfp">
     \\<reg name="d0" bitsize="64" regnum="23" type="ieee_double"/>
@@ -72,15 +85,24 @@ const target_xml_cm85 =
     \\<reg name="d15" bitsize="64" regnum="38" type="ieee_double"/>
     \\<reg name="fpscr" bitsize="32" regnum="39" type="uint32"/>
     \\</feature>
+;
+
+const target_xml_cm33 = common_xml_body ++ "\n</target>";
+
+const target_xml_cm85 = common_xml_body ++
+    \\
+    \\<feature name="org.gnu.gdb.arm.m-profile-mve">
+    \\<reg name="vpr" bitsize="32" regnum="50" type="uint32"/>
+    \\</feature>
     \\</target>
 ;
 
 /// Return the Armv8.1-M / Armv8-M target description XML document for `profile`.
 pub fn document(profile: CoreProfile) []const u8 {
-    // Both CM85 (Armv8.1-M FPv5-D16) and CM33 (Armv8-M FPv5-SP-D16) expose the
-    // same GDB m-profile, m-system, and 16-double VFP register descriptor set.
-    _ = profile;
-    return target_xml_cm85;
+    return switch (profile) {
+        .cm85 => target_xml_cm85,
+        .cm33 => target_xml_cm33,
+    };
 }
 
 /// Parse `<offset>,<length>` hex range arguments from a `qXfer` request.
@@ -143,13 +165,15 @@ pub fn handleFeaturesRead(
     return formatXferChunk(document(profile), range.offset, range.length, out) catch error.BufferTooSmall;
 }
 
-test "target.xml includes core, m-system, and VFP registers for CM85 and CM33" {
+test "target.xml includes core, m-system, TrustZone banked SP/LIM, VFP, and CM85-only VPR" {
     try std.testing.expectEqual(CoreProfile.cm85, CoreProfile.forDeviceCore(.ra8d2, 0));
     try std.testing.expectEqual(CoreProfile.cm33, CoreProfile.forDeviceCore(.ra8d2, 1));
+    try std.testing.expectEqual(CoreProfile.cm85, CoreProfile.forDeviceCore(.ra8p1, 0));
+    try std.testing.expectEqual(CoreProfile.cm33, CoreProfile.forDeviceCore(.ra8p1, 1));
     try std.testing.expectEqual(CoreProfile.cm85, CoreProfile.forDeviceCore(.ra8e1, 0));
     try std.testing.expectEqual(CoreProfile.cm33, CoreProfile.forDeviceCore(.ra4t1, 0));
 
-    const xml = document(.cm85);
+    const xml_m85 = document(.cm85);
     const required = [_][]const u8{
         "<architecture>arm</architecture>",
         "org.gnu.gdb.arm.m-profile",
@@ -166,19 +190,37 @@ test "target.xml includes core, m-system, and VFP registers for CM85 and CM33" {
         "name=\"basepri\"",
         "name=\"faultmask\"",
         "name=\"control\"",
+        "name=\"msplim\"",
+        "name=\"psplim\"",
+        "org.gnu.gdb.arm.secext",
+        "name=\"msp_s\"",
+        "name=\"psp_s\"",
+        "name=\"msp_ns\"",
+        "name=\"psp_ns\"",
+        "name=\"msplim_s\"",
+        "name=\"psplim_s\"",
+        "name=\"msplim_ns\"",
+        "name=\"psplim_ns\"",
         "org.gnu.gdb.arm.vfp",
         "name=\"d0\"",
         "name=\"d15\"",
         "name=\"fpscr\"",
     };
     for (required) |needle| {
-        try std.testing.expect(std.mem.indexOf(u8, xml, needle) != null);
+        try std.testing.expect(std.mem.indexOf(u8, xml_m85, needle) != null);
     }
+    try std.testing.expect(std.mem.indexOf(u8, xml_m85, "name=\"vpr\"") != null);
+
+    const xml_m33 = document(.cm33);
+    for (required) |needle| {
+        try std.testing.expect(std.mem.indexOf(u8, xml_m33, needle) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, xml_m33, "name=\"vpr\"") == null);
 }
 
 test "qXfer:features:read paginates full target.xml with m and l prefixes" {
     const full = document(.cm85);
-    var reassembled: [4096]u8 = undefined;
+    var reassembled: [8192]u8 = undefined;
     var total: usize = 0;
     var offset: usize = 0;
 

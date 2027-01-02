@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const rtt = @import("../rtt/root.zig");
+const safety = @import("../safety.zig");
 const sess_mod = @import("session.zig");
 const swd = @import("../swd/root.zig");
 const swd_types = swd.types;
@@ -25,7 +26,14 @@ pub const CounterHook = struct {
 };
 
 /// In-memory mock target + probe session backing unit tests across `src/cli/`.
+pub const ConfigWord = struct {
+    addr: u32,
+    val: u32,
+};
+
 pub const MockSession = struct {
+    dev: target.DeviceId = .ra8d2,
+    config_words: [16]?ConfigWord = @splat(null),
     probes: [8]transport.ProbeInfo = undefined,
     probe_count: usize = 0,
     health: sess_mod.TargetHealth = .{},
@@ -61,6 +69,7 @@ pub const MockSession = struct {
     pub fn initDefault(dev: target.DeviceId) MockSession {
         const info = target.forDevice(dev);
         var m = MockSession{
+            .dev = dev,
             .code_base = info.code_nv.base,
             .sram_base = info.sram_work_area.base,
             .boot_info = .{ .device = dev, .dlm_state = "OEM_PL2", .security_flags = 0x01, .idau_boundary = info.code_nv.base + 0x8000 },
@@ -103,6 +112,39 @@ pub const MockSession = struct {
 
     pub fn sramRam(self: *MockSession) rtt.MockRam {
         return .{ .base = self.sram_base, .bytes = &self.sram_mem };
+    }
+
+    pub fn setConfigWord(self: *MockSession, addr: u32, val: u32) void {
+        for (&self.config_words) |*slot| {
+            if (slot.*) |*cw| {
+                if (cw.addr == addr) {
+                    cw.val = val;
+                    return;
+                }
+            }
+        }
+        for (&self.config_words) |*slot| {
+            if (slot.* == null) {
+                slot.* = .{ .addr = addr, .val = val };
+                return;
+            }
+        }
+    }
+
+    fn getConfigWord(self: *const MockSession, addr: u32) ?u32 {
+        for (self.config_words) |slot| {
+            if (slot) |cw| {
+                if (cw.addr == addr) return cw.val;
+            }
+        }
+        return null;
+    }
+
+    fn isProtectedConfigAddr(self: *const MockSession, addr: u32, len: usize) bool {
+        for (safety.windowsFor(self.dev)) |win| {
+            if (win.overlap(addr, len) != null) return true;
+        }
+        return false;
     }
 
     pub fn setSwoBytes(self: *MockSession, data: []const u8) void {
@@ -197,6 +239,28 @@ pub const MockSession = struct {
             @memcpy(buf, src);
             return;
         }
+        if (buf.len == 4) {
+            if (self.getConfigWord(addr)) |w| {
+                std.mem.writeInt(u32, buf[0..4], w, .little);
+                return;
+            }
+            if (addr == 0xE000_EDD0) {
+                std.mem.writeInt(u32, buf[0..4], 0x0000_0001, .little); // SAU_CTRL.ENABLE
+                return;
+            }
+            if (addr == 0xE000_EDD4) {
+                std.mem.writeInt(u32, buf[0..4], 8, .little); // SAU_TYPE.SREGION = 8
+                return;
+            }
+            if (addr == 0xE000_EE08) {
+                std.mem.writeInt(u32, buf[0..4], 1 << 16, .little); // DSCSR.CDS = Secure
+                return;
+            }
+        }
+        if (self.isProtectedConfigAddr(addr, buf.len)) {
+            @memset(buf, 0xFF);
+            return;
+        }
         return error.OutOfBounds;
     }
 
@@ -219,6 +283,10 @@ pub const MockSession = struct {
         }
         if (trySlice(&self.code_mem, self.code_base, addr, data.len)) |dst| {
             @memcpy(dst, data);
+            return;
+        }
+        if (data.len == 4 and self.isProtectedConfigAddr(addr, data.len)) {
+            self.setConfigWord(addr, std.mem.readInt(u32, data[0..4], .little));
             return;
         }
         return error.OutOfBounds;
